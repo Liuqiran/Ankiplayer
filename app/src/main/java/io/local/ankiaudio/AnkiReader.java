@@ -28,26 +28,68 @@ final class AnkiReader {
         }
         return out;
     }
+    private static final String[] CARD_COLUMNS={"ord","deck_id","question","answer","answer_simple"};
+    private static final class Rendered {
+        final int ord; final long deckId; final String front,back,rawBack;
+        Rendered(Cursor c){ord=c.getInt(0);deckId=c.getLong(1);front=c.getString(2);back=c.getString(3);rawBack=c.getString(4);}
+    }
+    private static List<Long> ids(ContentResolver r,Uri uri,String query) {
+        List<Long> out=new ArrayList<>();
+        try(Cursor c=r.query(uri,new String[]{"_id"},query,null,null)){
+            if(c!=null) while(c.moveToNext()) out.add(c.getLong(0));
+        }
+        Collections.sort(out);return out;
+    }
+    private static boolean hasCardSearch(ContentResolver r,Uri uri){
+        try{return r.getType(uri)!=null;}catch(IllegalArgumentException|UnsupportedOperationException e){return false;}
+    }
+    private static void add(Rendered c,String deck,Map<String,Uri> files,JSONArray tracks,JSONArray group,int[] counts) throws JSONException{
+        counts[0]++;
+        JSONArray audio=new JSONArray();
+        for(String n:AudioLogic.cardSounds(c.front,c.back,c.rawBack)){
+            Uri u=files.get(n);if(u==null){counts[1]++;continue;}
+            audio.put(new JSONObject().put("name",n).put("uri",u.toString()));
+        }
+        if(audio.length()>0){group.put(tracks.length());tracks.put(new JSONObject().put("deck",deck).put("audio",audio));}
+    }
     static JSONObject playlist(ContentResolver r,Uri tree,List<String> decks,List<Integer> weights,int filter,boolean random,int repeat,int gap) throws Exception {
-        Map<String,Uri> files=media(r,tree); JSONArray tracks=new JSONArray(), groups=new JSONArray(); int missing=0, notes=0;
-        if(files.isEmpty()) throw new IllegalStateException("媒体文件夹为空，请选择 collection.media 本身，而不是上一级目录。");
-        Set<Long> seenNotes=new HashSet<>();
-        for(int i=0;i<decks.size();i++) {
-            String deck=decks.get(i); JSONArray ids=new JSONArray();
-            try(Cursor c=r.query(Uri.withAppendedPath(BASE,"notes"),new String[]{"_id","flds"},AudioLogic.deckQuery(deck,filter),null,"_id ASC")) {
-                if(c!=null) while(c.moveToNext()) {
-                    long nid=c.getLong(0); if(!seenNotes.add(nid)) continue; notes++;
-                    List<String> names=AudioLogic.sounds(c.getString(1)); JSONArray audio=new JSONArray();
-                    for(String n:names) {
-                        Uri u=files.get(n);
-                        if(u==null) { missing++; continue; }
-                        audio.put(new JSONObject().put("name",n).put("uri",u.toString()));
+        Map<String,Uri> files=media(r,tree);JSONArray tracks=new JSONArray(),groups=new JSONArray();int[] counts={0,0};
+        if(files.isEmpty())throw new IllegalStateException("媒体文件夹为空，请选择 collection.media 本身，而不是上一级目录。");
+        Uri cardBase=Uri.withAppendedPath(BASE,"cards"),noteBase=Uri.withAppendedPath(BASE,"notes");
+        boolean direct=hasCardSearch(r,cardBase);List<Deck> allDecks=direct?Collections.emptyList():decks(r);
+        Set<Long> seenCards=new HashSet<>();
+        for(int i=0;i<decks.size();i++){
+            String deck=decks.get(i),query=AudioLogic.deckQuery(deck,filter);JSONArray group=new JSONArray();
+            if(direct){
+                for(long cid:ids(r,cardBase,query)){
+                    if(!seenCards.add(cid))continue;
+                    try(Cursor c=r.query(ContentUris.withAppendedId(cardBase,cid),CARD_COLUMNS,null,null,null)){
+                        if(c!=null&&c.moveToFirst())add(new Rendered(c),deck,files,tracks,group,counts);
                     }
-                    if(audio.length()>0) { ids.put(tracks.length()); tracks.put(new JSONObject().put("deck",deck).put("audio",audio)); }
+                }
+            }else{
+                // Older AnkiDroid: query matching notes, then their individual rendered cards.
+                // Cache the matching note IDs per template ordinal to avoid counting siblings
+                // that do not match the search filter.
+                Set<Long> allowedDecks=new HashSet<>();for(Deck d:allDecks)if(d.name.equals(deck)||d.name.startsWith(deck+"::"))allowedDecks.add(d.id);
+                Map<Integer,Set<Long>> matching=new HashMap<>();
+                for(long nid:ids(r,noteBase,query)){
+                    Uri uri=Uri.withAppendedPath(ContentUris.withAppendedId(noteBase,nid),"cards");
+                    List<Rendered> cards=new ArrayList<>();
+                    try(Cursor c=r.query(uri,CARD_COLUMNS,null,null,null)){
+                        if(c!=null)while(c.moveToNext())cards.add(new Rendered(c));
+                    }
+                    cards.sort(Comparator.comparingInt(c->c.ord));
+                    for(Rendered c:cards){
+                        if(!allowedDecks.contains(c.deckId))continue;
+                        Set<Long> eligible=matching.get(c.ord);
+                        if(eligible==null){eligible=new HashSet<>(ids(r,noteBase,query+" card:"+(c.ord+1)));matching.put(c.ord,eligible);}
+                        if(eligible.contains(nid))add(c,deck,files,tracks,group,counts);
+                    }
                 }
             }
-            groups.put(new JSONObject().put("weight",weights.get(i)).put("ids",ids));
+            groups.put(new JSONObject().put("weight",weights.get(i)).put("ids",group));
         }
-        return new JSONObject().put("tracks",tracks).put("groups",groups).put("random",random).put("repeat",repeat).put("gap",gap).put("missing",missing).put("notes",notes);
+        return new JSONObject().put("tracks",tracks).put("groups",groups).put("random",random).put("repeat",repeat).put("gap",gap).put("missing",counts[1]).put("notes",counts[0]);
     }
 }

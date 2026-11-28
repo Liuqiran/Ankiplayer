@@ -4,10 +4,16 @@ public class AudioLogicTest {
     private static int checks=0;
     static void expect(boolean condition,String label){checks++;if(!condition)throw new AssertionError(label);}
     public static void main(String[] args){
-        expect(AudioLogic.sounds("word\u001f[sound:日本語.mp3][sound:test.opus][sound:日本語.mp3]").equals(Arrays.asList("日本語.mp3","test.opus")),"multi-field, Unicode, duplicate");
+        expect(AudioLogic.sounds("word\u001f[sound:日本語.mp3][sound:test.opus][sound:日本語.mp3]").equals(Arrays.asList("日本語.mp3","test.opus","日本語.mp3")),"multi-field, Unicode, duplicate");
         expect(AudioLogic.sounds("[sound:../x.mp3][sound:a/b.ogg][sound:..][sound:a\\b.mp3]").isEmpty(),"reject paths");
         expect(AudioLogic.sounds(null).isEmpty(),"null field");
         expect(AudioLogic.sounds("[SOUND:a.ogg]").equals(Arrays.asList("a.ogg")),"case insensitive tag");
+        expect(AudioLogic.cardSounds("[sound:q.mp3][sound:q.mp3]","[sound:q.mp3][sound:q.mp3]<hr id=answer>[sound:b.mp3][sound:q.mp3]","[anki:play:q:0][anki:play:q:1]<hr id=answer>[anki:play:a:0][anki:play:a:1]").equals(Arrays.asList("q.mp3","q.mp3","b.mp3","q.mp3")),"render order; exclude FrontSide references; retain intentional duplicates");
+        expect(AudioLogic.cardSounds("[sound:q.mp3]","[sound:b.mp3][sound:q.mp3]","[anki:play:a:0][anki:play:a:1]").equals(Arrays.asList("q.mp3","b.mp3","q.mp3")),"explicit answer repeats");
+        expect(AudioLogic.cardSounds("front [sound:q.mp3]","front [sound:q.mp3]<hr id=answer>[sound:b.mp3]",null).equals(Arrays.asList("q.mp3","b.mp3")),"legacy front prefix");
+        expect(AudioLogic.cardSounds("front [sound:q.mp3]","[sound:q.mp3][sound:b.mp3]","[sound:q.mp3][sound:b.mp3]").equals(Arrays.asList("q.mp3","q.mp3","b.mp3")),"do not globally deduplicate");
+        expect(AudioLogic.cardSounds("[sound:q.mp3]","[anki:play:q:1][sound:b.mp3]","[anki:play:q:1][anki:play:a:0]").equals(Arrays.asList("q.mp3","b.mp3")),"unresolved TTS");
+        expect(AudioLogic.cardSounds("no audio","[sound:b.mp3]",null).equals(Arrays.asList("b.mp3")),"back only");
         expect(AudioLogic.deckQuery("Japanese::Core",1).equals("\"deck:Japanese::Core\" -is:suspended is:due"),"due deck query");
         expect(AudioLogic.deckQuery("A B",2).contains("-is:new"),"non-new filter");
         expect(AudioLogic.deckQuery("A\"B",0).contains("A\\\"B"),"quote escaping");
