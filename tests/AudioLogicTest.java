@@ -1,0 +1,25 @@
+package io.local.ankiaudio;
+import java.util.*;
+public class AudioLogicTest {
+    private static int checks=0;
+    static void expect(boolean condition,String label){checks++;if(!condition)throw new AssertionError(label);}
+    public static void main(String[] args){
+        expect(AudioLogic.sounds("word\u001f[sound:日本語.mp3][sound:test.opus][sound:日本語.mp3]").equals(Arrays.asList("日本語.mp3","test.opus")),"multi-field, Unicode, duplicate");
+        expect(AudioLogic.sounds("[sound:../x.mp3][sound:a/b.ogg][sound:..][sound:a\\b.mp3]").isEmpty(),"reject paths");
+        expect(AudioLogic.sounds(null).isEmpty(),"null field");
+        expect(AudioLogic.sounds("[SOUND:a.ogg]").equals(Arrays.asList("a.ogg")),"case insensitive tag");
+        expect(AudioLogic.deckQuery("Japanese::Core",1).equals("\"deck:Japanese::Core\" -is:suspended is:due"),"due deck query");
+        expect(AudioLogic.deckQuery("A B",2).contains("-is:new"),"non-new filter");
+        expect(AudioLogic.deckQuery("A\"B",0).contains("A\\\"B"),"quote escaping");
+        List<List<Integer>> groups=Arrays.asList(Arrays.asList(0,1),Arrays.asList(2,3),Arrays.asList(4,5));
+        AudioLogic.Picker seq=new AudioLogic.Picker(groups,Arrays.asList(70,20,10),false,new Random(1));
+        for(int i=0;i<30;i++)expect(seq.next()==i%6,"sequential repeat");
+        AudioLogic.Picker random=new AudioLogic.Picker(groups,Arrays.asList(70,20,10),true,new Random(99));int[] counts=new int[3];
+        for(int i=0;i<100000;i++)counts[random.next()/2]++;
+        expect(Math.abs(counts[0]/100000.0-.7)<.01,"70 percent");expect(Math.abs(counts[1]/100000.0-.2)<.01,"20 percent");expect(Math.abs(counts[2]/100000.0-.1)<.01,"10 percent");
+        AudioLogic.Picker bag=new AudioLogic.Picker(Arrays.asList(Arrays.asList(1,2,3,4),Collections.emptyList()),Arrays.asList(1,999),true,new Random(1));
+        for(int i=0;i<20;i++){Set<Integer> set=new HashSet<>();for(int j=0;j<4;j++)set.add(bag.next());expect(set.size()==4,"shuffle bag without repeats within cycle; ignores empty groups");}
+        boolean rejected=false;try{new AudioLogic.Picker(Arrays.asList(Collections.emptyList()),Arrays.asList(1),true,new Random());}catch(IllegalArgumentException e){rejected=true;}expect(rejected,"empty queue rejected");
+        System.out.println("PASS: "+checks+" checks; random draw counts = "+Arrays.toString(counts));
+    }
+}
