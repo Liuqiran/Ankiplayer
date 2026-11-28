@@ -39,7 +39,7 @@ public class MainActivity extends Activity {
         heading("2  授权音频文件夹");pickFolder=button("选择 AnkiDroid 或 collection.media 文件夹",v->chooseFolder());root.addView(pickFolder);root.addView(text("文件很多时，直接选择上一级 AnkiDroid 文件夹，不必进入 collection.media。",13,MUTED));folder=text("尚未授权",14,MUTED);root.addView(folder);
         String saved=getPreferences(0).getString("media",null);if(saved!=null){tree=Uri.parse(saved);folder.setText(tree.getLastPathSegment());}
         heading("3  选择牌组与随机权重");pickDecks=button("搜索 / 选择牌组",v->openDecks());root.addView(pickDecks);selectedSummary=text("",14,MUTED);root.addView(selectedSummary);
-        heading("4  播放设置");filter=spinner("全部未暂停卡片","仅到期卡片","非新卡片（含学习中）");order=spinner("按权重随机循环","按卡片创建顺序循环");repeats=spinner("整张卡播放 1 次","整张卡播放 2 次","整张卡播放 3 次","整张卡播放 5 次");gap=spinner("间隔 0 秒","间隔 1 秒","间隔 2 秒","间隔 3 秒","间隔 5 秒");
+        heading("4  播放设置");filter=spinner("全部未暂停卡片","仅到期卡片","非新卡片（含学习中）");order=spinner("按权重随机循环","按卡片创建顺序循环","按 Anki 当前复习队列顺序");root.addView(text("复习队列模式只播放 Anki 当前排出的卡片（每牌组最多 1000 张），受每日限额及复习设置影响。多牌组依次播放。",13,MUTED));repeats=spinner("整张卡播放 1 次","整张卡播放 2 次","整张卡播放 3 次","整张卡播放 5 次");gap=spinner("间隔 0 秒","间隔 1 秒","间隔 2 秒","间隔 3 秒","间隔 5 秒");
         start=button("生成播放队列并开始",v->prepare());root.addView(start);heading("正在播放");now=text(PlaybackService.status,15,INK);root.addView(now);
         LinearLayout controls=new LinearLayout(this);controls.addView(button("上一张",v->command("prev")),new LinearLayout.LayoutParams(0,-2,1));controls.addView(button("播放 / 暂停",v->command("toggle")),new LinearLayout.LayoutParams(0,-2,1));controls.addView(button("下一张",v->command("next")),new LinearLayout.LayoutParams(0,-2,1));root.addView(controls);root.addView(button("停止播放",v->stopService(new Intent(this,PlaybackService.class))));
         root.addView(text("完全离线。只查询 AnkiDroid，不修改卡片、复习记录或 FSRS。每次开始会重新读取所选牌组。",13,MUTED));
@@ -55,7 +55,7 @@ public class MainActivity extends Activity {
         SharedPreferences prefs=getPreferences(0);
         try{JSONArray a=new JSONArray(prefs.getString("selectedDecks","[]"));for(int i=0;i<a.length();i++){JSONObject d=a.getJSONObject(i);selected.put(d.getString("name"),Math.max(1,Math.min(1000,d.getInt("weight"))));}}catch(JSONException ignored){}
         filter.setSelection(Math.min(2,Math.max(0,prefs.getInt("filter",0))));
-        order.setSelection(Math.min(1,Math.max(0,prefs.getInt("order",0))));
+        order.setSelection(Math.min(2,Math.max(0,prefs.getInt("order",0))));
         repeats.setSelection(Math.min(3,Math.max(0,prefs.getInt("repeats",0))));
         gap.setSelection(Math.min(4,Math.max(0,prefs.getInt("gap",0))));
         restoring=false;summary();
@@ -126,9 +126,9 @@ public class MainActivity extends Activity {
     }
     private void prepare(){if(tree==null){status.setText("请先授权 collection.media 文件夹。");return;}saveSettings();List<String> decks=new ArrayList<>(selected.keySet());List<Integer> weights=new ArrayList<>(selected.values());
         if(decks.isEmpty()){status.setText("请至少选择一个牌组");return;}for(String a:decks)for(String b:decks)if(!a.equals(b)&&b.startsWith(a+"::")){status.setText("请勿同时选择父牌组和子牌组");return;}
-        final Uri media=tree;final int f=filter.getSelectedItemPosition(),rep=new int[]{1,2,3,5}[repeats.getSelectedItemPosition()],delay=new int[]{0,1,2,3,5}[gap.getSelectedItemPosition()];final boolean random=order.getSelectedItemPosition()==0;
+        final Uri media=tree;final int f=filter.getSelectedItemPosition(),rep=new int[]{1,2,3,5}[repeats.getSelectedItemPosition()],delay=new int[]{0,1,2,3,5}[gap.getSelectedItemPosition()];final boolean random=order.getSelectedItemPosition()==0,scheduled=order.getSelectedItemPosition()==2;
         start.setEnabled(false);pickFolder.setEnabled(false);status.setText("正在后台读取卡片正反面与匹配音频文件…");
-        worker.submit(()->{try{JSONObject queue=AnkiReader.playlist(getContentResolver(),media,decks,weights,f,random,rep,delay);int n=queue.getJSONArray("tracks").length();if(n==0)throw new IllegalStateException("没有匹配到可播放音频；缺失引用："+queue.getInt("missing"));
+        worker.submit(()->{try{JSONObject queue=AnkiReader.playlist(getContentResolver(),media,decks,weights,f,random,scheduled,rep,delay);int n=queue.getJSONArray("tracks").length();if(n==0)throw new IllegalStateException(scheduled?"当前复习队列没有符合筛选的可播放卡片；可改用全部非新卡片＋随机模式。":"没有匹配到可播放音频；缺失引用："+queue.getInt("missing"));
             File temp=new File(getFilesDir(),"queue.tmp"),dest=new File(getFilesDir(),"queue.json");try(FileOutputStream s=new FileOutputStream(temp)){s.write(queue.toString().getBytes(StandardCharsets.UTF_8));}if(!temp.renameTo(dest))throw new IOException("无法保存队列");
             runOnUiThread(()->{if(isDestroyed())return;start.setEnabled(true);pickFolder.setEnabled(true);status.setText("可播卡片 "+n+" / 扫描 "+queue.optInt("notes")+(queue.optBoolean("mediaLazy")?"；音频将在播放时检查":"；缺失音频引用 "+queue.optInt("missing")));if(!resumed){status.append("。请回到界面后重新按开始。");return;}startForegroundService(new Intent(this,PlaybackService.class).setAction("load"));if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},30);});
         }catch(Exception e){runOnUiThread(()->{start.setEnabled(true);pickFolder.setEnabled(true);status.setText("无法生成队列："+e.getMessage());});}});

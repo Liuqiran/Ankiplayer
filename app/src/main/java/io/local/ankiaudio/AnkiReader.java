@@ -72,14 +72,44 @@ final class AnkiReader {
         }
         if(audio.length()>0){group.put(tracks.length());tracks.put(new JSONObject().put("deck",deck).put("audio",audio));}
     }
-    static JSONObject playlist(ContentResolver r,Uri tree,List<String> decks,List<Integer> weights,int filter,boolean random,int repeat,int gap) throws Exception {
+    static JSONObject playlist(ContentResolver r,Uri tree,List<String> decks,List<Integer> weights,int filter,boolean random,boolean scheduled,int repeat,int gap) throws Exception {
         MediaLookup files=new MediaLookup(r,tree);JSONArray tracks=new JSONArray(),groups=new JSONArray();int[] counts={0,0};
         Uri cardBase=Uri.withAppendedPath(BASE,"cards"),noteBase=Uri.withAppendedPath(BASE,"notes");
-        boolean direct=hasCardSearch(r,cardBase);List<Deck> allDecks=direct?Collections.emptyList():decks(r);
+        boolean direct=hasCardSearch(r,cardBase);List<Deck> allDecks=direct&&!scheduled?Collections.emptyList():decks(r);
         Set<Long> seenCards=new HashSet<>();
         for(int i=0;i<decks.size();i++){
             String deck=decks.get(i),query=AudioLogic.deckQuery(deck,filter);JSONArray group=new JSONArray();
-            if(direct){
+            if(scheduled){
+                Deck chosen=null;for(Deck d:allDecks)if(d.name.equals(deck)){chosen=d;break;}
+                if(chosen==null)throw new IllegalStateException("牌组不存在："+deck);
+                Set<Long> eligibleCards=direct&&filter!=0?new HashSet<>(ids(r,cardBase,query)):null;
+                Map<Integer,Set<Long>> matching=new HashMap<>();
+                List<long[]> scheduledCards=new ArrayList<>();
+                Uri schedule=Uri.withAppendedPath(BASE,"schedule");
+                try(Cursor c=r.query(schedule,new String[]{"note_id","ord"},"limit=?,deckID=?",new String[]{"1000",Long.toString(chosen.id)},null)){
+                    if(c!=null)while(c.moveToNext())scheduledCards.add(new long[]{c.getLong(0),c.getInt(1)});
+                }
+                Set<String> seen=new HashSet<>();
+                for(long[] key:scheduledCards){
+                    long nid=key[0];int ord=(int)key[1];
+                    if(!seen.add(nid+":"+ord))continue;
+                    if(!direct&&filter!=0){
+                        Set<Long> allowed=matching.get(ord);
+                        if(allowed==null){allowed=new HashSet<>(ids(r,noteBase,query+" card:"+(ord+1)));matching.put(ord,allowed);}
+                        if(!allowed.contains(nid))continue;
+                    }
+                    Uri cardUri=ContentUris.withAppendedId(Uri.withAppendedPath(ContentUris.withAppendedId(noteBase,nid),"cards"),ord);
+                    String[] columns={"ord","deck_id","question","answer","answer_simple","_id"};
+                    try(Cursor c=r.query(cardUri,columns,null,null,null)){
+                        if(c!=null&&c.moveToFirst()){
+                            long cid=c.getLong(5);
+                            if(eligibleCards!=null&&!eligibleCards.contains(cid))continue;
+                            if(!seenCards.add(cid))continue;
+                            add(new Rendered(c),deck,files,tracks,group,counts);
+                        }
+                    }
+                }
+            }else if(direct){
                 for(long cid:ids(r,cardBase,query)){
                     if(!seenCards.add(cid))continue;
                     try(Cursor c=r.query(ContentUris.withAppendedId(cardBase,cid),CARD_COLUMNS,null,null,null)){
