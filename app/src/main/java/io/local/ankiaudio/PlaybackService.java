@@ -9,11 +9,13 @@ import android.os.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.*;
 import org.json.*;
 
 public class PlaybackService extends Service {
     static volatile String status="尚未开始"; static volatile boolean running=false;
     private final Handler h=new Handler(Looper.getMainLooper());
+    private final ExecutorService loader=Executors.newSingleThreadExecutor(); private int loadGeneration=0; private boolean loading=false;
     private MediaPlayer player; private MediaSession session; private AudioManager manager; private AudioFocusRequest focus;
     private PowerManager.WakeLock wake; private JSONArray tracks; private AudioLogic.Picker picker;
     private int card=-1,part=0,played=0,repeat=1,gap=0,failed=0,historyPos=-1;
@@ -28,7 +30,18 @@ public class PlaybackService extends Service {
     }
     @Override public IBinder onBind(Intent i){return null;}
     @Override public int onStartCommand(Intent i,int flags,int id){String a=i==null?"stop":i.getAction();if("load".equals(a)){status="载入播放队列…";startForeground(22,notification());load();}else if("toggle".equals(a)){if(paused)resume();else pause(false);}else if("next".equals(a))next();else if("prev".equals(a))previous();else stopSelf();return START_NOT_STICKY;}
-    private void load(){h.removeCallbacksAndMessages(null);release();try{ByteArrayOutputStream out=new ByteArrayOutputStream();try(InputStream in=openFileInput("queue.json")){byte[] b=new byte[8192];int n;while((n=in.read(b))!=-1)out.write(b,0,n);}JSONObject q=new JSONObject(out.toString(StandardCharsets.UTF_8.name()));tracks=q.getJSONArray("tracks");repeat=q.getInt("repeat");gap=q.getInt("gap");JSONArray groups=q.getJSONArray("groups");List<List<Integer>> ids=new ArrayList<>();List<Integer> weights=new ArrayList<>();for(int j=0;j<groups.length();j++){JSONObject g=groups.getJSONObject(j);weights.add(g.getInt("weight"));JSONArray arr=g.getJSONArray("ids");List<Integer> list=new ArrayList<>();for(int k=0;k<arr.length();k++)list.add(arr.getInt(k));ids.add(list);}picker=new AudioLogic.Picker(ids,weights,q.getBoolean("random"),new Random());history.clear();historyPos=-1;failed=0;paused=false;resumeOnGain=false;next();}catch(Exception e){failStop("队列加载失败："+e.getMessage());}}
+    private void load(){
+        final int generation=++loadGeneration;loading=true;h.removeCallbacksAndMessages(null);release();picker=null;paused=false;unhold();
+        loader.submit(()->{try{
+            ByteArrayOutputStream out=new ByteArrayOutputStream();
+            try(InputStream in=openFileInput("queue.json")){byte[] b=new byte[8192];int n;while((n=in.read(b))!=-1)out.write(b,0,n);}
+            JSONObject q=new JSONObject(out.toString(StandardCharsets.UTF_8.name()));JSONArray loadedTracks=q.getJSONArray("tracks");int loadedRepeat=q.getInt("repeat"),loadedGap=q.getInt("gap");JSONArray groups=q.getJSONArray("groups");
+            List<List<Integer>> ids=new ArrayList<>();List<Integer> weights=new ArrayList<>();
+            for(int j=0;j<groups.length();j++){JSONObject g=groups.getJSONObject(j);weights.add(g.getInt("weight"));JSONArray arr=g.getJSONArray("ids");List<Integer> list=new ArrayList<>();for(int k=0;k<arr.length();k++)list.add(arr.getInt(k));ids.add(list);}
+            AudioLogic.Picker loadedPicker=new AudioLogic.Picker(ids,weights,q.getBoolean("random"),new Random());
+            h.post(()->{if(generation!=loadGeneration||!running)return;tracks=loadedTracks;repeat=loadedRepeat;gap=loadedGap;picker=loadedPicker;history.clear();historyPos=-1;failed=0;loading=false;paused=false;resumeOnGain=false;next();});
+        }catch(Exception e){h.post(()->{if(generation==loadGeneration&&running)failStop("队列加载失败："+e.getMessage());});}});
+    }
     private boolean acquireFocus(){if(!focusHeld)focusHeld=manager.requestAudioFocus(focus)==AudioManager.AUDIOFOCUS_REQUEST_GRANTED;return focusHeld;}
     private void hold(){if(!wake.isHeld())wake.acquire();}
     private void unhold(){if(wake.isHeld())wake.release();}
@@ -40,12 +53,12 @@ public class PlaybackService extends Service {
     }catch(Exception e){bad();}}
     private void bad(){failed++;if(failed>=Math.max(10,Math.min(100,tracks==null?10:tracks.length()*3))){failStop("连续音频读取失败，请重新授权媒体文件夹或检查格式。");return;}advance(true);}
     private void advance(boolean error){release();try{part++;if(part>=tracks.getJSONObject(card).getJSONArray("audio").length()){if(++played>=repeat){if(!paused)h.postDelayed(this::next,error?50:gap*1000L);return;}part=0;}if(!paused)h.postDelayed(this::play,error?50:gap*1000L);}catch(Exception e){failStop("播放队列异常："+e.getMessage());}}
-    private void pause(boolean transientLoss){resumeOnGain=transientLoss;paused=true;h.removeCallbacksAndMessages(null);if(player!=null&&ready)try{player.pause();}catch(Exception ignored){}if(!transientLoss){manager.abandonAudioFocusRequest(focus);focusHeld=false;}unhold();publish();}
+    private void pause(boolean transientLoss){if(loading)return;resumeOnGain=transientLoss;paused=true;h.removeCallbacksAndMessages(null);if(player!=null&&ready)try{player.pause();}catch(Exception ignored){}if(!transientLoss){manager.abandonAudioFocusRequest(focus);focusHeld=false;}unhold();publish();}
     private void resume(){if(picker==null||!paused)return;paused=false;resumeOnGain=false;if(!acquireFocus()){paused=true;status="音频焦点不可用";publish();return;}hold();if(player!=null&&ready){try{player.start();publish();return;}catch(Exception ignored){}}if(player!=null&&!ready){publish();return;}try{if(part>=tracks.getJSONObject(card).getJSONArray("audio").length())next();else play();}catch(Exception e){failStop("恢复播放失败");}}
     private void release(){ready=false;if(player!=null){MediaPlayer p=player;player=null;p.release();}}
     private void failStop(String msg){status=msg;stopSelf();}
     private PendingIntent command(String action,int code){return PendingIntent.getService(this,code,new Intent(this,PlaybackService.class).setAction(action),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);}
     private Notification notification(){PendingIntent open=PendingIntent.getActivity(this,0,new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);return new Notification.Builder(this,CHANNEL).setSmallIcon(android.R.drawable.ic_media_play).setContentTitle(paused?"Anki Audio · 已暂停":"Anki Audio").setContentText(status).setContentIntent(open).setOnlyAlertOnce(true).setVisibility(Notification.VISIBILITY_PUBLIC).setOngoing(!paused).addAction(new Notification.Action.Builder(android.R.drawable.ic_media_previous,"上一张",command("prev",1)).build()).addAction(new Notification.Action.Builder(paused?android.R.drawable.ic_media_play:android.R.drawable.ic_media_pause,paused?"播放":"暂停",command("toggle",2)).build()).addAction(new Notification.Action.Builder(android.R.drawable.ic_media_next,"下一张",command("next",3)).build()).addAction(new Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel,"停止",command("stop",4)).build()).setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken()).setShowActionsInCompactView(0,1,2)).build();}
     private void publish(){if(session==null)return;session.setMetadata(new MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE,status).putString(MediaMetadata.METADATA_KEY_ARTIST,"Anki Audio Player").build());session.setPlaybackState(new PlaybackState.Builder().setActions(PlaybackState.ACTION_PLAY|PlaybackState.ACTION_PAUSE|PlaybackState.ACTION_PLAY_PAUSE|PlaybackState.ACTION_SKIP_TO_NEXT|PlaybackState.ACTION_SKIP_TO_PREVIOUS|PlaybackState.ACTION_STOP).setState(paused?PlaybackState.STATE_PAUSED:PlaybackState.STATE_PLAYING,PlaybackState.PLAYBACK_POSITION_UNKNOWN,paused?0:1).build());getSystemService(NotificationManager.class).notify(22,notification());}
-    @Override public void onDestroy(){running=false;h.removeCallbacksAndMessages(null);release();if(manager!=null&&focus!=null)manager.abandonAudioFocusRequest(focus);unhold();unregisterReceiver(noisy);if(session!=null){session.setActive(false);session.release();}stopForeground(STOP_FOREGROUND_REMOVE);if(!status.contains("失败"))status="已停止";super.onDestroy();}
+    @Override public void onDestroy(){running=false;loadGeneration++;loader.shutdownNow();h.removeCallbacksAndMessages(null);release();if(manager!=null&&focus!=null)manager.abandonAudioFocusRequest(focus);unhold();unregisterReceiver(noisy);if(session!=null){session.setActive(false);session.release();}stopForeground(STOP_FOREGROUND_REMOVE);if(!status.contains("失败"))status="已停止";super.onDestroy();}
 }
