@@ -18,15 +18,35 @@ final class AnkiReader {
         }
         out.sort(Comparator.comparing(d->d.name)); return out;
     }
-    static Map<String,Uri> media(ContentResolver r, Uri tree) {
+    static String mediaRoot(ContentResolver r,Uri tree){
         String root=DocumentsContract.getTreeDocumentId(tree);
-        Map<String,Uri> out=new HashMap<>();
-        Uri children=DocumentsContract.buildChildDocumentsUriUsingTree(tree,root);
-        try(Cursor c=r.query(children,new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,DocumentsContract.Document.COLUMN_DISPLAY_NAME,DocumentsContract.Document.COLUMN_MIME_TYPE},null,null,null)) {
-            if(c==null) throw new IllegalStateException("无法读取所授权的媒体文件夹");
-            while(c.moveToNext()) if(!DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2))) out.put(c.getString(1),DocumentsContract.buildDocumentUriUsingTree(tree,c.getString(0)));
+        if(root.equals("collection.media")||root.endsWith("/collection.media")||root.endsWith(":collection.media"))return root;
+        Uri current=DocumentsContract.buildDocumentUriUsingTree(tree,root);
+        try(Cursor c=r.query(current,new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME},null,null,null)){
+            if(c!=null&&c.moveToFirst()&&"collection.media".equals(c.getString(0)))return root;
         }
-        return out;
+        Uri children=DocumentsContract.buildChildDocumentsUriUsingTree(tree,root);
+        try(Cursor c=r.query(children,new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,DocumentsContract.Document.COLUMN_DISPLAY_NAME,DocumentsContract.Document.COLUMN_MIME_TYPE},null,null,null)){
+            if(c!=null)while(c.moveToNext())if("collection.media".equals(c.getString(1))&&DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2)))return c.getString(0);
+        }
+        throw new IllegalStateException("请选择 AnkiDroid 上级目录或 collection.media 本身");
+    }
+    private static final class MediaLookup{
+        final Uri tree;final String root;final boolean direct;final Map<String,Uri> files=new HashMap<>();
+        MediaLookup(ContentResolver r,Uri tree){
+            this.tree=tree;root=mediaRoot(r,tree);direct="com.android.externalstorage.documents".equals(tree.getAuthority());
+            if(direct)return; // ExternalStorageProvider has predictable child IDs; don't list a huge directory.
+            Uri children=DocumentsContract.buildChildDocumentsUriUsingTree(tree,root);
+            try(Cursor c=r.query(children,new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,DocumentsContract.Document.COLUMN_DISPLAY_NAME,DocumentsContract.Document.COLUMN_MIME_TYPE},null,null,null)){
+                if(c==null)throw new IllegalStateException("无法读取所授权的媒体文件夹");
+                while(c.moveToNext())if(!DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2)))files.put(c.getString(1),DocumentsContract.buildDocumentUriUsingTree(tree,c.getString(0)));
+            }
+        }
+        Uri get(String name){
+            if(!direct)return files.get(name);
+            String sep=root.endsWith(":")||root.endsWith("/")?"":"/";
+            return DocumentsContract.buildDocumentUriUsingTree(tree,root+sep+name);
+        }
     }
     private static final String[] CARD_COLUMNS={"ord","deck_id","question","answer","answer_simple"};
     private static final class Rendered {
@@ -43,7 +63,7 @@ final class AnkiReader {
     private static boolean hasCardSearch(ContentResolver r,Uri uri){
         try{return r.getType(uri)!=null;}catch(IllegalArgumentException|UnsupportedOperationException e){return false;}
     }
-    private static void add(Rendered c,String deck,Map<String,Uri> files,JSONArray tracks,JSONArray group,int[] counts) throws JSONException{
+    private static void add(Rendered c,String deck,MediaLookup files,JSONArray tracks,JSONArray group,int[] counts) throws JSONException{
         counts[0]++;
         JSONArray audio=new JSONArray();
         for(String n:AudioLogic.cardSounds(c.front,c.back,c.rawBack)){
@@ -53,8 +73,7 @@ final class AnkiReader {
         if(audio.length()>0){group.put(tracks.length());tracks.put(new JSONObject().put("deck",deck).put("audio",audio));}
     }
     static JSONObject playlist(ContentResolver r,Uri tree,List<String> decks,List<Integer> weights,int filter,boolean random,int repeat,int gap) throws Exception {
-        Map<String,Uri> files=media(r,tree);JSONArray tracks=new JSONArray(),groups=new JSONArray();int[] counts={0,0};
-        if(files.isEmpty())throw new IllegalStateException("媒体文件夹为空，请选择 collection.media 本身，而不是上一级目录。");
+        MediaLookup files=new MediaLookup(r,tree);JSONArray tracks=new JSONArray(),groups=new JSONArray();int[] counts={0,0};
         Uri cardBase=Uri.withAppendedPath(BASE,"cards"),noteBase=Uri.withAppendedPath(BASE,"notes");
         boolean direct=hasCardSearch(r,cardBase);List<Deck> allDecks=direct?Collections.emptyList():decks(r);
         Set<Long> seenCards=new HashSet<>();
@@ -90,6 +109,6 @@ final class AnkiReader {
             }
             groups.put(new JSONObject().put("weight",weights.get(i)).put("ids",group));
         }
-        return new JSONObject().put("tracks",tracks).put("groups",groups).put("random",random).put("repeat",repeat).put("gap",gap).put("missing",counts[1]).put("notes",counts[0]);
+        return new JSONObject().put("tracks",tracks).put("groups",groups).put("random",random).put("repeat",repeat).put("gap",gap).put("missing",counts[1]).put("mediaLazy",files.direct).put("notes",counts[0]);
     }
 }

@@ -7,6 +7,8 @@ import android.net.Uri;
 import android.os.*;
 import android.view.*;
 import android.widget.*;
+import android.text.*;
+import android.provider.DocumentsContract;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -15,10 +17,13 @@ import org.json.*;
 
 public class MainActivity extends Activity {
     private static final int INK=0xff17332e, MUTED=0xff4b625d;
-    private LinearLayout root, deckRows; private TextView status, folder, now; private Button start, refresh;
+    private LinearLayout root; private TextView status, folder, now; private Button start, refresh, pickDecks, pickFolder; private TextView selectedSummary;
     private Spinner filter, order, repeats, gap; private Uri tree;
     private final ExecutorService worker=Executors.newSingleThreadExecutor();
-    private final List<CheckBox> checks=new ArrayList<>(); private final List<EditText> weightInputs=new ArrayList<>();
+    private final LinkedHashMap<String,Integer> selected=new LinkedHashMap<>();
+    private List<AnkiReader.Deck> available=Collections.emptyList();
+    private final ExecutorService folderWorker=Executors.newSingleThreadExecutor();
+    private boolean loadingDecks=false, restoring=true, resumed=false;
     private final Handler handler=new Handler(Looper.getMainLooper());
     private final Runnable ticker=new Runnable(){public void run(){now.setText(PlaybackService.status);handler.postDelayed(this,1000);}};
     private int dp(int v){return (int)(v*getResources().getDisplayMetrics().density+.5f);}
@@ -31,31 +36,102 @@ public class MainActivity extends Activity {
         if(Build.VERSION.SDK_INT>=35) scroll.setOnApplyWindowInsetsListener((v,insets)->{android.graphics.Insets i=insets.getInsets(WindowInsets.Type.systemBars());v.setPadding(i.left,i.top,i.right,i.bottom);return insets;});
         TextView title=text("Anki Audio Player",30,INK);title.setTypeface(null,1);root.addView(title);root.addView(text("本地牌组 · 正面→背面 · 锁屏循环",15,MUTED));
         heading("1  连接 AnkiDroid");refresh=button("读取 / 刷新牌组",v->connect());root.addView(refresh);status=text("请先连接 AnkiDroid",14,MUTED);root.addView(status);
-        heading("2  授权音频文件夹");root.addView(button("选择 collection.media 文件夹",v->chooseFolder()));folder=text("尚未授权",14,MUTED);root.addView(folder);
+        heading("2  授权音频文件夹");pickFolder=button("选择 AnkiDroid 或 collection.media 文件夹",v->chooseFolder());root.addView(pickFolder);root.addView(text("文件很多时，直接选择上一级 AnkiDroid 文件夹，不必进入 collection.media。",13,MUTED));folder=text("尚未授权",14,MUTED);root.addView(folder);
         String saved=getPreferences(0).getString("media",null);if(saved!=null){tree=Uri.parse(saved);folder.setText(tree.getLastPathSegment());}
-        heading("3  选择牌组与随机权重");root.addView(text("可多选，权重只影响随机模式，例如 70 / 20 / 10。父牌组包括子牌组，请不要重复选择。",14,MUTED));deckRows=new LinearLayout(this);deckRows.setOrientation(1);root.addView(deckRows);
+        heading("3  选择牌组与随机权重");pickDecks=button("搜索 / 选择牌组",v->openDecks());root.addView(pickDecks);selectedSummary=text("",14,MUTED);root.addView(selectedSummary);
         heading("4  播放设置");filter=spinner("全部未暂停卡片","仅到期卡片","非新卡片（含学习中）");order=spinner("按权重随机循环","按卡片创建顺序循环");repeats=spinner("整张卡播放 1 次","整张卡播放 2 次","整张卡播放 3 次","整张卡播放 5 次");gap=spinner("间隔 0 秒","间隔 1 秒","间隔 2 秒","间隔 3 秒","间隔 5 秒");
         start=button("生成播放队列并开始",v->prepare());root.addView(start);heading("正在播放");now=text(PlaybackService.status,15,INK);root.addView(now);
         LinearLayout controls=new LinearLayout(this);controls.addView(button("上一张",v->command("prev")),new LinearLayout.LayoutParams(0,-2,1));controls.addView(button("播放 / 暂停",v->command("toggle")),new LinearLayout.LayoutParams(0,-2,1));controls.addView(button("下一张",v->command("next")),new LinearLayout.LayoutParams(0,-2,1));root.addView(controls);root.addView(button("停止播放",v->stopService(new Intent(this,PlaybackService.class))));
         root.addView(text("完全离线。只查询 AnkiDroid，不修改卡片、复习记录或 FSRS。每次开始会重新读取所选牌组。",13,MUTED));
-        if(checkSelfPermission(AnkiReader.PERMISSION)==PackageManager.PERMISSION_GRANTED) loadDecks();
+        restoreSettings();
+        if(checkSelfPermission(AnkiReader.PERMISSION)==PackageManager.PERMISSION_GRANTED) status.setText("已授权；需要时再读取牌组");
     }
-    @Override protected void onResume(){super.onResume();handler.post(ticker);}
-    @Override protected void onPause(){handler.removeCallbacks(ticker);super.onPause();}
-    @Override protected void onDestroy(){worker.shutdownNow();handler.removeCallbacks(ticker);super.onDestroy();}
-    private void connect(){if(getPackageManager().resolveContentProvider("com.ichi2.anki.flashcards",0)==null){status.setText("找不到标准版 AnkiDroid，请先安装并打开它。");return;}if(checkSelfPermission(AnkiReader.PERMISSION)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{AnkiReader.PERMISSION},10);return;}loadDecks();}
-    @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] grants){super.onRequestPermissionsResult(request,permissions,grants);if(request==10){if(grants.length>0&&grants[0]==PackageManager.PERMISSION_GRANTED)loadDecks();else status.setText("未获得 AnkiDroid 数据权限，请在应用权限设置中授权。");}}
-    private void loadDecks(){refresh.setEnabled(false);status.setText("正在读取牌组…");worker.submit(()->{try{List<AnkiReader.Deck> list=AnkiReader.decks(getContentResolver());runOnUiThread(()->{if(isDestroyed())return;checks.clear();weightInputs.clear();deckRows.removeAllViews();for(AnkiReader.Deck d:list){LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);CheckBox c=new CheckBox(this);c.setText(d.name);c.setTextColor(INK);row.addView(c,new LinearLayout.LayoutParams(0,-2,1));EditText w=new EditText(this);w.setInputType(2);w.setText("100");w.setSingleLine(true);w.setContentDescription("权重 "+d.name);row.addView(w,new LinearLayout.LayoutParams(dp(72),-2));deckRows.addView(row);checks.add(c);weightInputs.add(w);}status.setText("已读取 "+list.size()+" 个牌组");refresh.setEnabled(true);});}catch(Exception e){runOnUiThread(()->{status.setText("读取失败："+e.getMessage());refresh.setEnabled(true);});}});}
-    private void chooseFolder(){Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);startActivityForResult(i,20);}
-    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==20&&result==RESULT_OK&&data!=null&&data.getData()!=null){try{Uri u=data.getData();getContentResolver().takePersistableUriPermission(u,data.getFlags()&Intent.FLAG_GRANT_READ_URI_PERMISSION);tree=u;getPreferences(0).edit().putString("media",u.toString()).apply();folder.setText(u.getLastPathSegment());}catch(Exception e){folder.setText("授权失败："+e.getMessage());}}}
-    private void prepare(){if(tree==null){status.setText("请先授权 collection.media 文件夹。");return;}List<String> decks=new ArrayList<>();List<Integer> weights=new ArrayList<>();for(int i=0;i<checks.size();i++)if(checks.get(i).isChecked()){decks.add(checks.get(i).getText().toString());try{int w=Integer.parseInt(weightInputs.get(i).getText().toString());if(w<1||w>1000)throw new NumberFormatException();weights.add(w);}catch(NumberFormatException e){status.setText("权重须为 1–1000 的整数");return;}}
+    @Override protected void onResume(){super.onResume();resumed=true;handler.post(ticker);}
+    @Override protected void onPause(){resumed=false;saveSettings();handler.removeCallbacks(ticker);super.onPause();}
+    @Override protected void onDestroy(){worker.shutdownNow();folderWorker.shutdownNow();handler.removeCallbacks(ticker);super.onDestroy();}
+    private void connect(){if(getPackageManager().resolveContentProvider("com.ichi2.anki.flashcards",0)==null){status.setText("找不到标准版 AnkiDroid，请先安装并打开它。");return;}if(checkSelfPermission(AnkiReader.PERMISSION)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{AnkiReader.PERMISSION},10);return;}loadDecks(true);}
+    @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] grants){super.onRequestPermissionsResult(request,permissions,grants);if(request==10){if(grants.length>0&&grants[0]==PackageManager.PERMISSION_GRANTED)loadDecks(true);else status.setText("未获得 AnkiDroid 数据权限，请在应用权限设置中授权。");}}
+    private void restoreSettings(){
+        SharedPreferences prefs=getPreferences(0);
+        try{JSONArray a=new JSONArray(prefs.getString("selectedDecks","[]"));for(int i=0;i<a.length();i++){JSONObject d=a.getJSONObject(i);selected.put(d.getString("name"),Math.max(1,Math.min(1000,d.getInt("weight"))));}}catch(JSONException ignored){}
+        filter.setSelection(Math.min(2,Math.max(0,prefs.getInt("filter",0))));
+        order.setSelection(Math.min(1,Math.max(0,prefs.getInt("order",0))));
+        repeats.setSelection(Math.min(3,Math.max(0,prefs.getInt("repeats",0))));
+        gap.setSelection(Math.min(4,Math.max(0,prefs.getInt("gap",0))));
+        restoring=false;summary();
+        AdapterView.OnItemSelectedListener listener=new AdapterView.OnItemSelectedListener(){public void onItemSelected(AdapterView<?> p,View v,int pos,long id){saveSettings();}public void onNothingSelected(AdapterView<?> p){}};
+        for(Spinner s:new Spinner[]{filter,order,repeats,gap})s.setOnItemSelectedListener(listener);
+    }
+    private void saveSettings(){
+        if(restoring||filter==null)return;
+        JSONArray a=new JSONArray();for(Map.Entry<String,Integer> e:selected.entrySet())try{a.put(new JSONObject().put("name",e.getKey()).put("weight",e.getValue()));}catch(JSONException ignored){}
+        getPreferences(0).edit().putString("selectedDecks",a.toString()).putInt("filter",filter.getSelectedItemPosition()).putInt("order",order.getSelectedItemPosition()).putInt("repeats",repeats.getSelectedItemPosition()).putInt("gap",gap.getSelectedItemPosition()).apply();
+    }
+    private void summary(){
+        StringBuilder b=new StringBuilder("已选 "+selected.size()+" 个牌组");int n=0;
+        for(Map.Entry<String,Integer> e:selected.entrySet()){if(n++==8){b.append("\n…");break;}b.append("\n").append(e.getKey()).append(" · ").append(e.getValue());}
+        selectedSummary.setText(b.toString());
+    }
+    private void openDecks(){
+        if(available.isEmpty()){connect();return;}showDeckDialog();
+    }
+    private void loadDecks(boolean show){
+        if(loadingDecks)return;loadingDecks=true;refresh.setEnabled(false);pickDecks.setEnabled(false);status.setText("正在后台读取牌组名称…");
+        folderWorker.submit(()->{try{List<AnkiReader.Deck> list=AnkiReader.decks(getContentResolver());runOnUiThread(()->{
+            if(isDestroyed())return;available=list;loadingDecks=false;refresh.setEnabled(true);pickDecks.setEnabled(true);status.setText("已读取 "+list.size()+" 个牌组名称");
+            if(show&&resumed)showDeckDialog();
+        });}catch(Exception e){runOnUiThread(()->{if(isDestroyed())return;loadingDecks=false;refresh.setEnabled(true);pickDecks.setEnabled(true);status.setText("读取失败："+e.getMessage());});}});
+    }
+    private void showDeckDialog(){
+        LinearLayout pane=new LinearLayout(this);pane.setOrientation(1);pane.setPadding(dp(16),dp(6),dp(16),0);
+        EditText search=new EditText(this);search.setSingleLine(true);search.setHint("搜索牌组名称");pane.addView(search);
+        CheckBox chosen=new CheckBox(this);chosen.setText("仅显示已选牌组");chosen.setChecked(!selected.isEmpty());pane.addView(chosen);
+        TextView count=text("",13,MUTED);pane.addView(count);
+        ListView list=new ListView(this);pane.addView(list,new LinearLayout.LayoutParams(-1,dp(300)));
+        List<String> names=new ArrayList<>(),labels=new ArrayList<>();
+        ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_list_item_1,labels);list.setAdapter(adapter);
+        Runnable update=()->{names.clear();labels.clear();String q=search.getText().toString().toLowerCase(Locale.ROOT).trim();int total=0;
+            Iterable<String> source;
+            if(chosen.isChecked())source=new ArrayList<>(selected.keySet());else{ArrayList<String> all=new ArrayList<>();for(AnkiReader.Deck d:available)all.add(d.name);source=all;}
+            for(String name:source){if(!name.toLowerCase(Locale.ROOT).contains(q))continue;total++;if(names.size()>=50)continue;names.add(name);labels.add((selected.containsKey(name)?"✓ "+selected.get(name)+" · ":"＋ ")+name);}
+            adapter.notifyDataSetChanged();count.setText("显示 "+names.size()+" / "+total+" 个匹配结果"+(total>50?"，输入关键词缩小范围":""));
+        };
+        search.addTextChangedListener(new TextWatcher(){public void beforeTextChanged(CharSequence s,int st,int c,int a){}public void onTextChanged(CharSequence s,int st,int b,int c){if(chosen.isChecked()&&s.length()>0)chosen.setChecked(false);update.run();}public void afterTextChanged(Editable e){}});
+        chosen.setOnCheckedChangeListener((b,c)->update.run());
+        list.setOnItemClickListener((parent,v,pos,id)->{
+            String name=names.get(pos);EditText weight=new EditText(this);weight.setInputType(2);weight.setText(String.valueOf(selected.getOrDefault(name,100)));weight.setSelectAllOnFocus(true);
+            AlertDialog d=new AlertDialog.Builder(this).setTitle(name).setMessage("随机播放权重（1–1000）").setView(weight).setPositiveButton("保存",null).setNeutralButton("移除",(dlg,w)->{selected.remove(name);saveSettings();summary();update.run();}).setNegativeButton("取消",null).create();
+            d.setOnShowListener(x->d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(b->{try{int w=Integer.parseInt(weight.getText().toString());if(w<1||w>1000)throw new NumberFormatException();selected.put(name,w);saveSettings();summary();update.run();d.dismiss();}catch(NumberFormatException e){weight.setError("请输入 1–1000");}}));d.show();
+        });
+        update.run();new AlertDialog.Builder(this).setTitle("选择牌组").setView(pane).setPositiveButton("完成",null).show();
+    }
+    private void chooseFolder(){
+        Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        i.putExtra(DocumentsContract.EXTRA_INITIAL_URI,DocumentsContract.buildDocumentUri("com.android.externalstorage.documents","primary:"));
+        startActivityForResult(i,20);
+    }
+    @Override protected void onActivityResult(int request,int result,Intent data){
+        super.onActivityResult(request,result,data);
+        if(request==20&&result==RESULT_OK&&data!=null&&data.getData()!=null){
+            Uri u=data.getData();int flags=data.getFlags()&Intent.FLAG_GRANT_READ_URI_PERMISSION;
+            folder.setText("正在后台保存文件夹授权…");pickFolder.setEnabled(false);start.setEnabled(false);
+            folderWorker.submit(()->{try{
+                getContentResolver().takePersistableUriPermission(u,flags);
+                // Validate only the chosen folder or its immediate media child, not all files.
+                String mediaId=AnkiReader.mediaRoot(getContentResolver(),u);
+                getPreferences(0).edit().putString("media",u.toString()).apply();
+                runOnUiThread(()->{if(isDestroyed())return;tree=u;folder.setText("已授权："+mediaId);pickFolder.setEnabled(true);start.setEnabled(true);});
+            }catch(Exception e){runOnUiThread(()->{if(isDestroyed())return;folder.setText("授权失败："+e.getMessage());pickFolder.setEnabled(true);start.setEnabled(true);});}});
+        }
+    }
+    private void prepare(){if(tree==null){status.setText("请先授权 collection.media 文件夹。");return;}saveSettings();List<String> decks=new ArrayList<>(selected.keySet());List<Integer> weights=new ArrayList<>(selected.values());
         if(decks.isEmpty()){status.setText("请至少选择一个牌组");return;}for(String a:decks)for(String b:decks)if(!a.equals(b)&&b.startsWith(a+"::")){status.setText("请勿同时选择父牌组和子牌组");return;}
         final Uri media=tree;final int f=filter.getSelectedItemPosition(),rep=new int[]{1,2,3,5}[repeats.getSelectedItemPosition()],delay=new int[]{0,1,2,3,5}[gap.getSelectedItemPosition()];final boolean random=order.getSelectedItemPosition()==0;
-        start.setEnabled(false);status.setText("正在读取卡片正反面与匹配音频文件…");
+        start.setEnabled(false);pickFolder.setEnabled(false);status.setText("正在后台读取卡片正反面与匹配音频文件…");
         worker.submit(()->{try{JSONObject queue=AnkiReader.playlist(getContentResolver(),media,decks,weights,f,random,rep,delay);int n=queue.getJSONArray("tracks").length();if(n==0)throw new IllegalStateException("没有匹配到可播放音频；缺失引用："+queue.getInt("missing"));
             File temp=new File(getFilesDir(),"queue.tmp"),dest=new File(getFilesDir(),"queue.json");try(FileOutputStream s=new FileOutputStream(temp)){s.write(queue.toString().getBytes(StandardCharsets.UTF_8));}if(!temp.renameTo(dest))throw new IOException("无法保存队列");
-            runOnUiThread(()->{if(isDestroyed())return;start.setEnabled(true);status.setText("可播卡片 "+n+" / 扫描 "+queue.optInt("notes")+"；缺失音频引用 "+queue.optInt("missing"));if(!hasWindowFocus()){status.append("。请回到界面后重新按开始。");return;}startForegroundService(new Intent(this,PlaybackService.class).setAction("load"));if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},30);});
-        }catch(Exception e){runOnUiThread(()->{start.setEnabled(true);status.setText("无法生成队列："+e.getMessage());});}});
+            runOnUiThread(()->{if(isDestroyed())return;start.setEnabled(true);pickFolder.setEnabled(true);status.setText("可播卡片 "+n+" / 扫描 "+queue.optInt("notes")+(queue.optBoolean("mediaLazy")?"；音频将在播放时检查":"；缺失音频引用 "+queue.optInt("missing")));if(!resumed){status.append("。请回到界面后重新按开始。");return;}startForegroundService(new Intent(this,PlaybackService.class).setAction("load"));if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},30);});
+        }catch(Exception e){runOnUiThread(()->{start.setEnabled(true);pickFolder.setEnabled(true);status.setText("无法生成队列："+e.getMessage());});}});
     }
     private void command(String action){if(PlaybackService.running)startService(new Intent(this,PlaybackService.class).setAction(action));else now.setText("请先生成播放队列");}
 }
