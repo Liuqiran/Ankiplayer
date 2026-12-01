@@ -1,4 +1,4 @@
-# Anki Audio Player v0.1.2
+# Anki Audio Player v0.1.3
 独立 Android 播放器，通过 AnkiDroid API 读取本地牌组，用系统文件夹授权读取原始媒体。无网络权限，不修改复习数据。
 ## Build
 GitHub Actions → Build APK → Artifacts → AnkiAudioPlayer-debug. 解压安装 app-debug.apk。
@@ -9,3 +9,5 @@ GitHub Actions → Build APK → Artifacts → AnkiAudioPlayer-debug. 解压安�
 新版：按需搜索牌组（每次最多显示 50 项），自动保存选择、权重、筛选、顺序、重复次数和间隔。支持授权 AnkiDroid 父文件夹；本地共享存储按文件名生成媒体 URI，播放时检查实际文件，避免整库扫描。系统文件选择器本身的性能不受本应用控制。
 
 复习队列模式：通过 AnkiDroid schedule API 查询每个选定牌组当前调度顺序（最多 1000 张/牌组），只循环当前队列的快照；不提交答案，也不推进 FSRS。队列受 Anki 的每日限额、学习/复习顺序及当前状态限制，多个牌组按选择顺序连接。旧 API 的筛选通过笔记及模板序号匹配。
+
+0.1.3: ID-only queue, render current card on demand, TTS template directives using installed Android voices. Standard {{tts language:Field}} supports plain fields, conditional sections, speed and exact installed voice names; unresolved references are matched only when counts agree. Custom JS, complex filters, arbitrary AnkiDroid TTS settings and inline legacy TTS are not guaranteed. Media authorization optional for TTS-only playback.

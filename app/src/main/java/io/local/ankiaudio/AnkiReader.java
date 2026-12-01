@@ -31,11 +31,11 @@ final class AnkiReader {
         }
         throw new IllegalStateException("请选择 AnkiDroid 上级目录或 collection.media 本身");
     }
-    private static final class MediaLookup{
+    static final class MediaLookup{
         final Uri tree;final String root;final boolean direct;final Map<String,Uri> files=new HashMap<>();
         MediaLookup(ContentResolver r,Uri tree){
-            this.tree=tree;root=mediaRoot(r,tree);direct="com.android.externalstorage.documents".equals(tree.getAuthority());
-            if(direct)return; // ExternalStorageProvider has predictable child IDs; don't list a huge directory.
+            this.tree=tree;root=tree==null?null:mediaRoot(r,tree);direct=tree!=null&&"com.android.externalstorage.documents".equals(tree.getAuthority());
+            if(tree==null||direct)return; // ExternalStorageProvider has predictable child IDs; don't list a huge directory.
             Uri children=DocumentsContract.buildChildDocumentsUriUsingTree(tree,root);
             try(Cursor c=r.query(children,new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,DocumentsContract.Document.COLUMN_DISPLAY_NAME,DocumentsContract.Document.COLUMN_MIME_TYPE},null,null,null)){
                 if(c==null)throw new IllegalStateException("无法读取所授权的媒体文件夹");
@@ -43,15 +43,16 @@ final class AnkiReader {
             }
         }
         Uri get(String name){
+            if(tree==null)return null;
             if(!direct)return files.get(name);
             String sep=root.endsWith(":")||root.endsWith("/")?"":"/";
             return DocumentsContract.buildDocumentUriUsingTree(tree,root+sep+name);
         }
     }
-    private static final String[] CARD_COLUMNS={"ord","deck_id","question","answer","answer_simple"};
+    private static final String[] CARD_COLUMNS={"ord","deck_id","question","answer","answer_simple","note_id","question_simple"};
     private static final class Rendered {
-        final int ord; final long deckId; final String front,back,rawBack;
-        Rendered(Cursor c){ord=c.getInt(0);deckId=c.getLong(1);front=c.getString(2);back=c.getString(3);rawBack=c.getString(4);}
+        final int ord; final long deckId,nid; final String front,back,rawBack,rawFront;
+        Rendered(Cursor c){ord=c.getInt(0);deckId=c.getLong(1);front=c.getString(2);back=c.getString(3);rawBack=c.getString(4);nid=c.getLong(5);rawFront=c.getString(6);}
     }
     private static List<Long> ids(ContentResolver r,Uri uri,String query) {
         List<Long> out=new ArrayList<>();
@@ -63,17 +64,57 @@ final class AnkiReader {
     private static boolean hasCardSearch(ContentResolver r,Uri uri){
         try{return r.getType(uri)!=null;}catch(IllegalArgumentException|UnsupportedOperationException e){return false;}
     }
-    private static void add(Rendered c,String deck,MediaLookup files,JSONArray tracks,JSONArray group,int[] counts) throws JSONException{
-        counts[0]++;
-        JSONArray audio=new JSONArray();
-        for(String n:AudioLogic.cardSounds(c.front,c.back,c.rawBack)){
-            Uri u=files.get(n);if(u==null){counts[1]++;continue;}
-            audio.put(new JSONObject().put("name",n).put("uri",u.toString()));
+    private static void reference(String deck,Uri uri,JSONArray tracks,JSONArray group) throws JSONException {
+        group.put(tracks.length());tracks.put(new JSONObject().put("deck",deck).put("ref",uri.toString()));
+    }
+    static final class Resolver {
+        final ContentResolver r; final MediaLookup media; final Map<Long,String[]> fields=new HashMap<>(); final Map<String,String[]> templates=new HashMap<>();
+        Resolver(ContentResolver r,Uri tree){this.r=r;media=new MediaLookup(r,tree);}
+        private String[] template(long mid,int ord){
+            String key=mid+":"+ord;if(templates.containsKey(key))return templates.get(key);
+            Uri model=ContentUris.withAppendedId(Uri.withAppendedPath(BASE,"models"),mid);
+            String[] result=null;
+            try(Cursor c=r.query(Uri.withAppendedPath(model,"templates"),new String[]{"ord","question_format","answer_format"},null,null,null)){
+                if(c!=null)while(c.moveToNext())if(c.getInt(0)==ord){result=new String[]{c.getString(1),c.getString(2)};break;}
+            }
+            templates.put(key,result);return result;
         }
-        if(audio.length()>0){group.put(tracks.length());tracks.put(new JSONObject().put("deck",deck).put("audio",audio));}
+        private List<TtsLogic.Speech> speech(Rendered c,boolean back){
+            List<TtsLogic.Speech> empty=Collections.emptyList();
+            Uri note=ContentUris.withAppendedId(Uri.withAppendedPath(BASE,"notes"),c.nid);
+            try(Cursor n=r.query(note,new String[]{"mid","flds"},null,null,null)){
+                if(n==null||!n.moveToFirst())return empty;
+                long mid=n.getLong(0);String[] values=n.getString(1).split("\u001f",-1);
+                String[] names=fields.get(mid);
+                if(names==null){try(Cursor f=r.query(ContentUris.withAppendedId(Uri.withAppendedPath(BASE,"models"),mid),new String[]{"field_names"},null,null,null)){
+                    if(f==null||!f.moveToFirst())return empty;names=f.getString(0).split("\u001f",-1);fields.put(mid,names);
+                }}
+                Map<String,String> map=new HashMap<>();for(int k=0;k<Math.min(names.length,values.length);k++)map.put(names[k],values[k]);
+                String[] t=template(mid,c.ord);if(t==null)t=template(mid,0);if(t==null)return empty;
+                return TtsLogic.fromTemplate(t[back?1:0],map);
+            }
+        }
+        JSONObject resolve(JSONObject track) throws Exception {
+            Uri uri=Uri.parse(track.getString("ref"));JSONArray clips=new JSONArray();
+            try(Cursor c=r.query(uri,CARD_COLUMNS,null,null,null)){
+                if(c==null||!c.moveToFirst())return new JSONObject().put("deck",track.getString("deck")).put("audio",clips);
+                Rendered card=new Rendered(c);
+                List<TtsLogic.Speech> q=Collections.emptyList(),a=Collections.emptyList();
+                if(TtsLogic.hasRefs(card.front)||TtsLogic.hasRefs(card.back)){
+                    try{q=speech(card,false);a=speech(card,true);}catch(Exception ignored){}
+                }
+                for(TtsLogic.Item item:TtsLogic.items(card.front,card.back,card.rawBack,q,a)){
+                    if(item.speech!=null){
+                        String spoken=android.text.Html.fromHtml(item.speech.text,android.text.Html.FROM_HTML_MODE_LEGACY).toString().trim();
+                        if(!spoken.isEmpty())clips.put(new JSONObject().put("name",spoken).put("tts",spoken).put("lang",item.speech.lang).put("rate",item.speech.rate).put("voices",item.speech.voices));
+                    }else{Uri u=media.get(item.file);if(u!=null)clips.put(new JSONObject().put("name",item.file).put("uri",u.toString()));}
+                }
+            }
+            return new JSONObject().put("deck",track.getString("deck")).put("audio",clips);
+        }
     }
     static JSONObject playlist(ContentResolver r,Uri tree,List<String> decks,List<Integer> weights,int filter,boolean random,boolean scheduled,int repeat,int gap) throws Exception {
-        MediaLookup files=new MediaLookup(r,tree);JSONArray tracks=new JSONArray(),groups=new JSONArray();int[] counts={0,0};
+        JSONArray tracks=new JSONArray(),groups=new JSONArray();int[] counts={0,0};
         Uri cardBase=Uri.withAppendedPath(BASE,"cards"),noteBase=Uri.withAppendedPath(BASE,"notes");
         boolean direct=hasCardSearch(r,cardBase);List<Deck> allDecks=direct&&!scheduled?Collections.emptyList():decks(r);
         Set<Long> seenCards=new HashSet<>();
@@ -99,22 +140,20 @@ final class AnkiReader {
                         if(!allowed.contains(nid))continue;
                     }
                     Uri cardUri=ContentUris.withAppendedId(Uri.withAppendedPath(ContentUris.withAppendedId(noteBase,nid),"cards"),ord);
-                    String[] columns={"ord","deck_id","question","answer","answer_simple","_id"};
+                    String[] columns={"_id"};
                     try(Cursor c=r.query(cardUri,columns,null,null,null)){
                         if(c!=null&&c.moveToFirst()){
-                            long cid=c.getLong(5);
+                            long cid=c.getLong(0);
                             if(eligibleCards!=null&&!eligibleCards.contains(cid))continue;
                             if(!seenCards.add(cid))continue;
-                            add(new Rendered(c),deck,files,tracks,group,counts);
+                            reference(deck,cardUri,tracks,group);
                         }
                     }
                 }
             }else if(direct){
                 for(long cid:ids(r,cardBase,query)){
                     if(!seenCards.add(cid))continue;
-                    try(Cursor c=r.query(ContentUris.withAppendedId(cardBase,cid),CARD_COLUMNS,null,null,null)){
-                        if(c!=null&&c.moveToFirst())add(new Rendered(c),deck,files,tracks,group,counts);
-                    }
+                    reference(deck,ContentUris.withAppendedId(cardBase,cid),tracks,group);
                 }
             }else{
                 // Older AnkiDroid: query matching notes, then their individual rendered cards.
@@ -124,21 +163,19 @@ final class AnkiReader {
                 Map<Integer,Set<Long>> matching=new HashMap<>();
                 for(long nid:ids(r,noteBase,query)){
                     Uri uri=Uri.withAppendedPath(ContentUris.withAppendedId(noteBase,nid),"cards");
-                    List<Rendered> cards=new ArrayList<>();
-                    try(Cursor c=r.query(uri,CARD_COLUMNS,null,null,null)){
-                        if(c!=null)while(c.moveToNext())cards.add(new Rendered(c));
+                    List<int[]> ords=new ArrayList<>();
+                    try(Cursor c=r.query(uri,new String[]{"ord","deck_id"},null,null,null)){
+                        if(c!=null)while(c.moveToNext())if(allowedDecks.contains(c.getLong(1)))ords.add(new int[]{c.getInt(0)});
                     }
-                    cards.sort(Comparator.comparingInt(c->c.ord));
-                    for(Rendered c:cards){
-                        if(!allowedDecks.contains(c.deckId))continue;
-                        Set<Long> eligible=matching.get(c.ord);
-                        if(eligible==null){eligible=new HashSet<>(ids(r,noteBase,query+" card:"+(c.ord+1)));matching.put(c.ord,eligible);}
-                        if(eligible.contains(nid))add(c,deck,files,tracks,group,counts);
+                    ords.sort(Comparator.comparingInt(x->x[0]));
+                    for(int[] entry:ords){int ord=entry[0];Set<Long> eligible=matching.get(ord);
+                        if(eligible==null){eligible=new HashSet<>(ids(r,noteBase,query+" card:"+(ord+1)));matching.put(ord,eligible);}
+                        if(eligible.contains(nid))reference(deck,ContentUris.withAppendedId(uri,ord),tracks,group);
                     }
                 }
             }
             groups.put(new JSONObject().put("weight",weights.get(i)).put("ids",group));
         }
-        return new JSONObject().put("tracks",tracks).put("groups",groups).put("random",random).put("repeat",repeat).put("gap",gap).put("missing",counts[1]).put("mediaLazy",files.direct).put("notes",counts[0]);
+        return new JSONObject().put("tracks",tracks).put("groups",groups).put("random",random).put("repeat",repeat).put("gap",gap).put("missing",0).put("mediaLazy",true).put("notes",tracks.length()).put("mediaTree",tree==null?"":tree.toString());
     }
 }
