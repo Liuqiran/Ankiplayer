@@ -26,6 +26,11 @@ public class AudioLogicTest {
         AudioLogic.Picker bag=new AudioLogic.Picker(Arrays.asList(Arrays.asList(1,2,3,4),Collections.emptyList()),Arrays.asList(1,999),true,new Random(1));
         for(int i=0;i<20;i++){Set<Integer> set=new HashSet<>();for(int j=0;j<4;j++)set.add(bag.next());expect(set.size()==4,"shuffle bag without repeats within cycle; ignores empty groups");}
         boolean rejected=false;try{new AudioLogic.Picker(Arrays.asList(Collections.emptyList()),Arrays.asList(1),true,new Random());}catch(IllegalArgumentException e){rejected=true;}expect(rejected,"empty queue rejected");
+        Map<String,String> fields=new HashMap<>();fields.put("Tagalog","Magandang umaga");fields.put("English","Good morning");
+        List<TtsLogic.Speech> speech=TtsLogic.fromTemplate("{{#Tagalog}}{{tts fil_PH speed=0.8:Tagalog}}{{/Tagalog}}{{^Tagalog}}{{tts en_US:English}}{{/Tagalog}}",fields);
+        expect(speech.size()==1&&speech.get(0).lang.equals("fil-PH")&&speech.get(0).text.equals("Magandang umaga")&&speech.get(0).rate==0.8f,"TTS language, field, condition, speed");
+        List<TtsLogic.Item> mix=TtsLogic.items("[sound:a.mp3][anki:play:q:1]","[sound:a.mp3][anki:play:q:1][sound:b.mp3]","[anki:play:q:0][anki:play:q:1][anki:play:a:0]",speech,Collections.emptyList());
+        expect(mix.size()==3&&mix.get(0).file.equals("a.mp3")&&mix.get(1).speech.text.equals("Magandang umaga")&&mix.get(2).file.equals("b.mp3"),"mixed audio and TTS; skip FrontSide");
         System.out.println("PASS: "+checks+" checks; random draw counts = "+Arrays.toString(counts));
     }
 }
