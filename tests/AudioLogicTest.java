@@ -36,6 +36,18 @@ public class AudioLogicTest {
         expect(!AudioLogic.cacheValid(-1,-1,100,110,20),"unknown note modification not reused across sessions");
         expect(!AudioLogic.cacheValid(42,42,100,121,20),"expired cache");
         expect(!AudioLogic.cacheValid(42,42,120,110,20),"clock moved backwards");
+        String front="<div class=\"speech\">[anki:tts lang=fil_PH speed=1.0]salamat, Maraming salamat.[/anki:tts]</div>";
+        String back=front+"<hr id=\"answer\"><div class=\"speech\">[anki:tts lang=en_US speed=1.0]Thanks. Thank you very much.[/anki:tts]</div>";
+        List<TtsLogic.Item> legacy=TtsLogic.items(front,back,back,Collections.emptyList(),Collections.emptyList());
+        expect(legacy.size()==2,"user Tagalog template: FrontSide not repeated");
+        expect(legacy.get(0).speech.lang.equals("fil-PH")&&legacy.get(0).speech.text.equals("salamat, Maraming salamat.")&&legacy.get(0).speech.rate==1f,"user Tagalog fields and rate");
+        expect(legacy.get(1).speech.lang.equals("en-US")&&legacy.get(1).speech.text.equals("Thanks. Thank you very much."),"English answer fields");
+        String wrapped="<div>"+front+"</div><hr id='answer' />[anki:tts lang=en_US speed=0.8]Thanks[/anki:tts]";
+        expect(TtsLogic.items(front,wrapped,wrapped,Collections.emptyList(),Collections.emptyList()).size()==2,"wrapped FrontSide");
+        String mixed="[sound:q.mp3][anki:tts lang='fil_PH' speed=\"0.8\"]salamat[/anki:tts][sound:r.mp3]";
+        List<TtsLogic.Item> legacyMix=TtsLogic.items(mixed,null,null,Collections.emptyList(),Collections.emptyList());
+        expect(legacyMix.size()==3&&legacyMix.get(0).file.equals("q.mp3")&&legacyMix.get(1).speech.rate==.8f&&legacyMix.get(2).file.equals("r.mp3"),"legacy block mixed with sound files");
+        expect(TtsLogic.items("[anki:tts lang=fil_PH speed=1]same[/anki:tts]","[anki:tts lang=en_US speed=1]same[/anki:tts]",null,Collections.emptyList(),Collections.emptyList()).size()==2,"same text in different languages");
         System.out.println("PASS: "+checks+" checks; random draw counts = "+Arrays.toString(counts));
     }
 }

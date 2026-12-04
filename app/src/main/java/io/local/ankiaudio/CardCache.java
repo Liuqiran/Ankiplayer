@@ -13,7 +13,7 @@ final class CardCache extends SQLiteOpenHelper {
         protected boolean removeEldestEntry(Map.Entry<String,JSONObject> e){return size()>32;}
     };
     private int writes;
-    CardCache(Context c,String epoch,JSONObject mods){super(c,"rendered_cards_v1.db",null,1);this.epoch=epoch;this.mods=mods;}
+    CardCache(Context c,String epoch,JSONObject mods){super(c,"rendered_cards_v1.db",null,2);this.epoch=epoch;this.mods=mods;}
     public void onCreate(SQLiteDatabase d){d.execSQL("CREATE TABLE rendered (ref TEXT PRIMARY KEY, epoch TEXT NOT NULL, nid TEXT NOT NULL, modified INTEGER NOT NULL, saved INTEGER NOT NULL, payload TEXT NOT NULL)");}
     public void onUpgrade(SQLiteDatabase d,int a,int b){d.execSQL("DROP TABLE IF EXISTS rendered");onCreate(d);}
     private long mod(String nid){return mods==null?-1:mods.optLong(nid,-1);}
