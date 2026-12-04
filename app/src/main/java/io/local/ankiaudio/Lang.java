@@ -5,6 +5,9 @@ final class Lang {
  static volatile int index=0;
  static final Map<String,String[]> data=new HashMap<>();
  static {
+ data.put("Refresh card cache",new String[]{"Refresh card cache","カードキャッシュを更新","Kartencache erneuern"});
+ data.put("Refresh saved card audio instructions? Start playback again afterward.",new String[]{"Refresh saved card audio instructions? Start playback again afterward.","音声情報を更新しますか？再生を開始し直してください。","Gespeicherte Audioanweisungen erneuern? Danach Wiedergabe neu starten."});
+ data.put("Card cache refreshed",new String[]{"Card cache refreshed","キャッシュ更新済み","Kartencache erneuert"});
  data.put("本地牌组 · 正面→背面 · 锁屏循环",new String[]{"Local decks · front → back · background","ローカルデッキ · 表→裏 · バックグラウンド","Lokale Stapel · Vorderseite → Rückseite · Hintergrund"});
  data.put("1  连接 AnkiDroid",new String[]{"1  Connect AnkiDroid","1  AnkiDroid に接続","1  AnkiDroid verbinden"});
  data.put("读取 / 刷新牌组",new String[]{"Load / refresh decks","デッキを読み込む・更新","Stapel laden / aktualisieren"});
@@ -96,5 +99,5 @@ final class Lang {
  }
  static void init(Context c){String saved=c.getSharedPreferences("ui",0).getString("language","");if(saved.isEmpty()){String l=Locale.getDefault().getLanguage();index="ja".equals(l)?1:"de".equals(l)?2:"zh".equals(l)?3:0;}else index=Math.max(0,Math.min(3,Integer.parseInt(saved)));}
  static void select(Context c,int i){index=i;c.getSharedPreferences("ui",0).edit().putString("language",String.valueOf(i)).apply();}
- static String tr(String s){String[] t=data.get(s);return t==null||index==3?s:t[index];}
+ static String tr(String s){String[] t=data.get(s);if(index==3){if(s.equals("Refresh card cache"))return "刷新卡片缓存";if(s.equals("Refresh saved card audio instructions? Start playback again afterward."))return "刷新卡片音频缓存？之后请重新开始播放。";if(s.equals("Card cache refreshed"))return "卡片缓存已刷新";}return t==null||index==3?s:t[index];}
 }

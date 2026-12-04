@@ -32,19 +32,22 @@ final class AnkiReader {
         throw new IllegalStateException("请选择 AnkiDroid 上级目录或 collection.media 本身");
     }
     static final class MediaLookup{
-        final Uri tree;final String root;final boolean direct;final Map<String,Uri> files=new HashMap<>();
+        final Uri tree;final String root;final boolean direct;final ContentResolver resolver;final Map<String,Uri> files=new HashMap<>();long lastScan=0;
         MediaLookup(ContentResolver r,Uri tree){
-            this.tree=tree;root=tree==null?null:mediaRoot(r,tree);direct=tree!=null&&"com.android.externalstorage.documents".equals(tree.getAuthority());
-            if(tree==null||direct)return; // ExternalStorageProvider has predictable child IDs; don't list a huge directory.
+            this.tree=tree;this.resolver=r;root=tree==null?null:mediaRoot(r,tree);direct=tree!=null&&"com.android.externalstorage.documents".equals(tree.getAuthority());
+            if(tree==null||direct)return;
+            scan();
+        }
+        void scan(){lastScan=android.os.SystemClock.elapsedRealtime();files.clear();
             Uri children=DocumentsContract.buildChildDocumentsUriUsingTree(tree,root);
-            try(Cursor c=r.query(children,new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,DocumentsContract.Document.COLUMN_DISPLAY_NAME,DocumentsContract.Document.COLUMN_MIME_TYPE},null,null,null)){
+            try(Cursor c=resolver.query(children,new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,DocumentsContract.Document.COLUMN_DISPLAY_NAME,DocumentsContract.Document.COLUMN_MIME_TYPE},null,null,null)){
                 if(c==null)throw new IllegalStateException("无法读取所授权的媒体文件夹");
                 while(c.moveToNext())if(!DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2)))files.put(c.getString(1),DocumentsContract.buildDocumentUriUsingTree(tree,c.getString(0)));
             }
         }
         Uri get(String name){
             if(tree==null)return null;
-            if(!direct)return files.get(name);
+            if(!direct){if(!files.containsKey(name)&&android.os.SystemClock.elapsedRealtime()-lastScan>60000)scan();return files.get(name);}
             String sep=root.endsWith(":")||root.endsWith("/")?"":"/";
             return DocumentsContract.buildDocumentUriUsingTree(tree,root+sep+name);
         }
@@ -69,7 +72,9 @@ final class AnkiReader {
     }
     static final class Resolver {
         final ContentResolver r; final MediaLookup media; final Map<Long,String[]> fields=new HashMap<>(); final Map<String,String[]> templates=new HashMap<>();
-        Resolver(ContentResolver r,Uri tree){this.r=r;media=new MediaLookup(r,tree);}
+        final CardCache cache;
+        Resolver(Context c,Uri tree,String epoch,JSONObject mods){this.r=c.getContentResolver();media=new MediaLookup(r,tree);cache=new CardCache(c,epoch,mods);}
+        void close(){cache.close();}
         private String[] template(long mid,int ord){
             String key=mid+":"+ord;if(templates.containsKey(key))return templates.get(key);
             Uri model=ContentUris.withAppendedId(Uri.withAppendedPath(BASE,"models"),mid);
@@ -95,31 +100,38 @@ final class AnkiReader {
             }
         }
         JSONObject resolve(JSONObject track) throws Exception {
-            Uri uri=Uri.parse(track.getString("ref"));JSONArray clips=new JSONArray();
+            String ref=track.getString("ref");JSONObject raw=cache.get(ref);
+            if(raw==null){raw=render(track);cache.put(ref,raw);}
+            JSONArray audio=new JSONArray(),items=raw.getJSONArray("audio");for(int i=0;i<items.length();i++){JSONObject item=items.getJSONObject(i);if(item.has("tts"))audio.put(item);else{Uri u=media.get(item.getString("file"));if(u!=null)audio.put(new JSONObject().put("name",item.getString("name")).put("uri",u.toString()));}}
+            return new JSONObject().put("deck",track.getString("deck")).put("audio",audio);
+        }
+        private JSONObject render(JSONObject track) throws Exception {
+            Uri uri=Uri.parse(track.getString("ref"));JSONArray clips=new JSONArray();long nid=0;boolean partial=false;
             try(Cursor c=r.query(uri,CARD_COLUMNS,null,null,null)){
                 if(c==null||!c.moveToFirst())return new JSONObject().put("deck",track.getString("deck")).put("audio",clips);
-                Rendered card=new Rendered(c);
+                Rendered card=new Rendered(c);nid=card.nid;
                 List<TtsLogic.Speech> q=Collections.emptyList(),a=Collections.emptyList();
                 if(TtsLogic.hasRefs(card.front)||TtsLogic.hasRefs(card.back)){
-                    try{q=speech(card,false);a=speech(card,true);}catch(Exception ignored){}
+                    try{q=speech(card,false);a=speech(card,true);}catch(Exception ignored){partial=true;}
                 }
                 for(TtsLogic.Item item:TtsLogic.items(card.front,card.back,card.rawBack,q,a)){
                     if(item.speech!=null){
                         String spoken=android.text.Html.fromHtml(item.speech.text,android.text.Html.FROM_HTML_MODE_LEGACY).toString().trim();
                         if(!spoken.isEmpty())clips.put(new JSONObject().put("name",spoken).put("tts",spoken).put("lang",item.speech.lang).put("rate",item.speech.rate).put("voices",item.speech.voices));
-                    }else{Uri u=media.get(item.file);if(u!=null)clips.put(new JSONObject().put("name",item.file).put("uri",u.toString()));}
+                    }else{clips.put(new JSONObject().put("name",item.file).put("file",item.file));}
                 }
             }
-            return new JSONObject().put("deck",track.getString("deck")).put("audio",clips);
+            return new JSONObject().put("nid",Long.toString(nid)).put("partial",partial).put("audio",clips);
         }
     }
     static JSONObject playlist(ContentResolver r,Uri tree,List<String> decks,List<Integer> weights,int filter,boolean random,boolean scheduled,int repeat,int gap) throws Exception {
-        JSONArray tracks=new JSONArray(),groups=new JSONArray();int[] counts={0,0};
+        JSONArray tracks=new JSONArray(),groups=new JSONArray();JSONObject mods=new JSONObject();
         Uri cardBase=Uri.withAppendedPath(BASE,"cards"),noteBase=Uri.withAppendedPath(BASE,"notes");
         boolean direct=hasCardSearch(r,cardBase);List<Deck> allDecks=direct&&!scheduled?Collections.emptyList():decks(r);
         Set<Long> seenCards=new HashSet<>();
         for(int i=0;i<decks.size();i++){
             String deck=decks.get(i),query=AudioLogic.deckQuery(deck,filter);JSONArray group=new JSONArray();
+            try(Cursor notes=r.query(noteBase,new String[]{"_id","mod"},query,null,null)){if(notes!=null)while(notes.moveToNext())mods.put(Long.toString(notes.getLong(0)),notes.getLong(1));}catch(Exception ignored){}
             if(scheduled){
                 Deck chosen=null;for(Deck d:allDecks)if(d.name.equals(deck)){chosen=d;break;}
                 if(chosen==null)throw new IllegalStateException("牌组不存在："+deck);
@@ -176,6 +188,6 @@ final class AnkiReader {
             }
             groups.put(new JSONObject().put("weight",weights.get(i)).put("ids",group));
         }
-        return new JSONObject().put("tracks",tracks).put("groups",groups).put("random",random).put("repeat",repeat).put("gap",gap).put("missing",0).put("mediaLazy",true).put("notes",tracks.length()).put("mediaTree",tree==null?"":tree.toString());
+        return new JSONObject().put("tracks",tracks).put("groups",groups).put("random",random).put("repeat",repeat).put("gap",gap).put("missing",0).put("mediaLazy",true).put("notes",tracks.length()).put("mediaTree",tree==null?"":tree.toString()).put("noteMods",mods);
     }
 }
