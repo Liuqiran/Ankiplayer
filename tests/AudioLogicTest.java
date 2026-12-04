@@ -31,6 +31,11 @@ public class AudioLogicTest {
         expect(speech.size()==1&&speech.get(0).lang.equals("fil-PH")&&speech.get(0).text.equals("Magandang umaga")&&speech.get(0).rate==0.8f,"TTS language, field, condition, speed");
         List<TtsLogic.Item> mix=TtsLogic.items("[sound:a.mp3][anki:play:q:1]","[sound:a.mp3][anki:play:q:1][sound:b.mp3]","[anki:play:q:0][anki:play:q:1][anki:play:a:0]",speech,Collections.emptyList());
         expect(mix.size()==3&&mix.get(0).file.equals("a.mp3")&&mix.get(1).speech.text.equals("Magandang umaga")&&mix.get(2).file.equals("b.mp3"),"mixed audio and TTS; skip FrontSide");
+        expect(AudioLogic.cacheValid(42,42,100,110,20),"cache hit for unchanged note");
+        expect(!AudioLogic.cacheValid(43,42,100,110,20),"edited note invalidates cache");
+        expect(!AudioLogic.cacheValid(-1,-1,100,110,20),"unknown note modification not reused across sessions");
+        expect(!AudioLogic.cacheValid(42,42,100,121,20),"expired cache");
+        expect(!AudioLogic.cacheValid(42,42,120,110,20),"clock moved backwards");
         System.out.println("PASS: "+checks+" checks; random draw counts = "+Arrays.toString(counts));
     }
 }

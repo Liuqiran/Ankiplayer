@@ -20,10 +20,10 @@ public class PlaybackService extends Service {
     private AnkiReader.Resolver resolver; private JSONObject currentTrack; private volatile int requestGeneration=0; private TextToSpeech tts; private boolean ttsReady=false; private File pendingSpeech, targetSpeech; private String utterance; private long utteranceId=0; private MediaPlayer player; private MediaSession session; private AudioManager manager; private AudioFocusRequest focus;
     private PowerManager.WakeLock wake; private JSONArray tracks; private AudioLogic.Picker picker;
     private int card=-1,part=0,played=0,repeat=1,gap=0,failed=0,historyPos=-1;
-    private final ArrayList<Integer> history=new ArrayList<>(); private final ArrayDeque<Integer> upcoming=new ArrayDeque<>(); private boolean paused=false,ready=false,focusHeld=false,resumeOnGain=false;
+    private final ArrayList<Integer> history=new ArrayList<>(); private final ArrayDeque<Integer> upcoming=new ArrayDeque<>(); private volatile boolean paused=false; private boolean ready=false,focusHeld=false,resumeOnGain=false;
     private static final String CHANNEL="anki_audio"; private final AudioAttributes attrs=new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build();
     private final BroadcastReceiver noisy=new BroadcastReceiver(){public void onReceive(Context c,Intent i){if(!paused)pause(false);}};
-    @Override public void onCreate(){super.onCreate();Lang.init(this);running=true;tts=new TextToSpeech(this,code->h.post(()->{ttsReady=code==TextToSpeech.SUCCESS;if(ttsReady){tts.setAudioAttributes(attrs);tts.setOnUtteranceProgressListener(new UtteranceProgressListener(){public void onStart(String id){}public void onDone(String id){h.post(()->{if(id.equals(utterance))speechDone();});}public void onError(String id){h.post(()->{if(id.equals(utterance))speechError();});}});}}));manager=getSystemService(AudioManager.class);wake=getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"AnkiAudio:playback");wake.setReferenceCounted(false);
+    @Override public void onCreate(){super.onCreate();Lang.init(this);running=true;tts=new TextToSpeech(this,code->new Handler(Looper.getMainLooper()).post(()->{if(!running)return;ttsReady=code==TextToSpeech.SUCCESS;if(ttsReady){tts.setAudioAttributes(attrs);tts.setOnUtteranceProgressListener(new UtteranceProgressListener(){public void onStart(String id){}public void onDone(String id){h.post(()->{if(id.equals(utterance))speechDone();});}public void onError(String id){h.post(()->{if(id.equals(utterance))speechError();});}});}}));manager=getSystemService(AudioManager.class);wake=getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"AnkiAudio:playback");wake.setReferenceCounted(false);
         focus=new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).setAudioAttributes(attrs).setWillPauseWhenDucked(true).setOnAudioFocusChangeListener(change->{if(change==AudioManager.AUDIOFOCUS_GAIN){focusHeld=true;if(resumeOnGain){resumeOnGain=false;resume();}}else if(change==AudioManager.AUDIOFOCUS_LOSS){focusHeld=false;pause(false);}else if(!paused){pause(true);}},h).build();
         getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel(CHANNEL,"Anki audio playback",NotificationManager.IMPORTANCE_LOW));
         session=new MediaSession(this,"AnkiAudio");session.setCallback(new MediaSession.Callback(){@Override public void onPlay(){resume();}@Override public void onPause(){pause(false);}@Override public void onSkipToNext(){next();}@Override public void onSkipToPrevious(){previous();}@Override public void onStop(){stopSelf();}},h);session.setActive(true);
@@ -51,14 +51,14 @@ public class PlaybackService extends Service {
     private void next(){if(picker==null)return;h.removeCallbacksAndMessages(null);release();if(historyPos+1<history.size())card=history.get(++historyPos);else{card=upcoming.isEmpty()?picker.next():upcoming.removeFirst();history.add(card);historyPos++;if(history.size()>500){history.remove(0);historyPos--;}}part=0;played=0;resolveCard();}
     private void previous(){if(picker==null)return;h.removeCallbacksAndMessages(null);release();if(historyPos>0)card=history.get(--historyPos);part=0;played=0;resolveCard();}
     private void resolveCard(){
-        final int request=++requestGeneration,generation=loadGeneration,index=card;currentTrack=null;release();
+        final int request=++requestGeneration,generation=loadGeneration,index=card;currentTrack=null;release();if(!paused)hold();
         status=Lang.tr("Reading card ")+(index+1)+" / "+tracks.length();publish();
         final JSONObject ref=tracks.optJSONObject(index);final AnkiReader.Resolver source=resolver;
         while(upcoming.size()<5)upcoming.addLast(picker.next());
         final List<JSONObject> warm=new ArrayList<>();for(int n:upcoming)if(n!=index)warm.add(tracks.optJSONObject(n));
         loader.submit(()->{JSONObject result=null;try{result=source.resolve(ref);}catch(Exception ignored){}final JSONObject loaded=result;
             h.post(()->{if(!running||generation!=loadGeneration||request!=requestGeneration)return;currentTrack=loaded;if(paused)return;if(loaded==null||loaded.optJSONArray("audio")==null||loaded.optJSONArray("audio").length()==0){skipEmpty();return;}play();});
-            for(JSONObject next:warm){if(generation!=loadGeneration||request!=requestGeneration||!running||Thread.currentThread().isInterrupted())break;try{source.resolve(next);}catch(Exception ignored){}}
+            for(JSONObject next:warm){if(generation!=loadGeneration||request!=requestGeneration||!running||paused||Thread.currentThread().isInterrupted())break;try{source.resolve(next);}catch(Exception ignored){}}
         });
     }
     private void skipEmpty(){
@@ -78,12 +78,12 @@ public class PlaybackService extends Service {
             if(file.isFile()&&file.length()>44){file.setLastModified(System.currentTimeMillis());playMedia(Uri.fromFile(file));return;}
             targetSpeech=file;pendingSpeech=new File(file.getParentFile(),file.getName()+"."+UUID.randomUUID()+".tmp");utterance="anki-"+(++utteranceId);
             int rc=tts.synthesizeToFile(spoken,new Bundle(),pendingSpeech,utterance);
-            if(rc==TextToSpeech.ERROR){speechError();}else publish();return;
+            if(rc==TextToSpeech.ERROR){speechError();}else{String id=utterance;h.postDelayed(()->{if(id.equals(utterance)&&pendingSpeech!=null){utterance=null;tts.stop();speechError();}},45000);publish();}return;
         }
         playMedia(Uri.parse(c.getString("uri")));
     }catch(Exception e){bad();}}
     private void playMedia(Uri uri) throws Exception {
-        MediaPlayer p=new MediaPlayer();player=p;ready=false;p.setAudioAttributes(attrs);p.setDataSource(this,uri);p.setOnPreparedListener(mp->{if(player!=mp)return;ready=true;if(!paused){mp.start();publish();}});p.setOnCompletionListener(mp->{if(player==mp){failed=0;advance(false);}});p.setOnErrorListener((mp,what,extra)->{if(player==mp){if(uri.getScheme().equals("file"))new File(uri.getPath()).delete();bad();}return true;});p.prepareAsync();publish();
+        MediaPlayer p=new MediaPlayer();player=p;ready=false;p.setAudioAttributes(attrs);p.setDataSource(this,uri);p.setOnPreparedListener(mp->{if(player!=mp)return;ready=true;if(!paused){mp.start();publish();}});p.setOnCompletionListener(mp->{if(player==mp){failed=0;advance(false);}});p.setOnErrorListener((mp,what,extra)->{if(player==mp){if("file".equals(uri.getScheme()))new File(uri.getPath()).delete();bad();}return true;});p.prepareAsync();publish();
     }
     private void speechDone(){
         utterance=null;if(pendingSpeech==null){failed=0;advance(false);return;}
@@ -97,7 +97,7 @@ public class PlaybackService extends Service {
     private void bad(){failed++;if(failed>=100){status=Lang.tr("Audio unavailable; retrying in 30 seconds");publish();release();unhold();h.postDelayed(()->{failed=0;next();},30000);return;}advance(true);}
     private void advance(boolean error){release();try{part++;if(part>=currentTrack.getJSONArray("audio").length()){if(++played>=repeat){if(!paused)h.postDelayed(this::next,error?50:gap*1000L);return;}part=0;}if(!paused)h.postDelayed(this::play,error?50:gap*1000L);}catch(Exception e){failStop(Lang.tr("播放队列异常：")+e.getMessage());}}
     private void pause(boolean transientLoss){if(loading)return;resumeOnGain=transientLoss;paused=true;h.removeCallbacksAndMessages(null);cancelSpeech();if(player!=null&&ready)try{player.pause();}catch(Exception ignored){}if(!transientLoss){manager.abandonAudioFocusRequest(focus);focusHeld=false;}unhold();publish();}
-    private void resume(){if(picker==null||!paused)return;paused=false;resumeOnGain=false;if(!acquireFocus()){paused=true;status=Lang.tr("音频焦点不可用");publish();return;}hold();if(currentTrack==null){resolveCard();return;}if(currentTrack.optJSONArray("audio")==null||currentTrack.optJSONArray("audio").length()==0){next();return;}if(player!=null&&ready){try{player.start();publish();return;}catch(Exception ignored){}}if(player!=null&&!ready){publish();return;}try{if(part>=tracks.getJSONObject(card).getJSONArray("audio").length())next();else play();}catch(Exception e){failStop(Lang.tr("恢复播放失败"));}}
+    private void resume(){if(picker==null||!paused)return;paused=false;resumeOnGain=false;if(!acquireFocus()){paused=true;status=Lang.tr("音频焦点不可用");publish();return;}hold();if(currentTrack==null){resolveCard();return;}if(currentTrack.optJSONArray("audio")==null||currentTrack.optJSONArray("audio").length()==0){next();return;}if(player!=null&&ready){try{player.start();publish();return;}catch(Exception ignored){}}if(player!=null&&!ready){publish();return;}try{if(part>=currentTrack.getJSONArray("audio").length())next();else play();}catch(Exception e){failStop(Lang.tr("恢复播放失败"));}}
     private void release(){cancelSpeech();ready=false;if(player!=null){MediaPlayer p=player;player=null;p.release();}}
     private void failStop(String msg){status=msg;stopSelf();}
     private PendingIntent command(String action,int code){return PendingIntent.getService(this,code,new Intent(this,PlaybackService.class).setAction(action),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);}

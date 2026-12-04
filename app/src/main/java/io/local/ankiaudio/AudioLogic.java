@@ -46,6 +46,9 @@ public final class AudioLogic {
         out.addAll(sounds(back));
         return out;
     }
+    static boolean cacheValid(long current,long savedMod,long savedAt,long now,long ttl){
+        return current>=0&&current==savedMod&&savedAt<=now&&now-savedAt<=ttl;
+    }
     public static String deckQuery(String deck, int filter) {
         return "\"deck:" + deck.replace("\\", "\\\\").replace("\"", "\\\"") + "\" -is:suspended" + (filter == 1 ? " is:due" : filter == 2 ? " -is:new" : "");
     }

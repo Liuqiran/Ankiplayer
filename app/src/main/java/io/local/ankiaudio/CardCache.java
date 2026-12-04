@@ -22,7 +22,7 @@ final class CardCache extends SQLiteOpenHelper {
         try(Cursor c=getReadableDatabase().query("rendered",new String[]{"nid","modified","saved","payload"},"ref=? AND epoch=?",new String[]{ref,epoch},null,null,null)){
             if(!c.moveToFirst())return null;
             long current=mod(c.getString(0)),now=System.currentTimeMillis();
-            if(current<0||current!=c.getLong(1)||now-c.getLong(2)>TTL||now<c.getLong(2))return null;
+            if(!AudioLogic.cacheValid(current,c.getLong(1),c.getLong(2),now,TTL))return null;
             JSONObject data=new JSONObject(c.getString(3));hot.put(ref,data);return data;
         }catch(Exception e){return null;}
     }
