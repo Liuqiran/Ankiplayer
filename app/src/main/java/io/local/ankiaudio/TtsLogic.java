@@ -8,7 +8,7 @@ final class TtsLogic {
     static final Pattern MUSTACHE=Pattern.compile("\\{\\{([^{}]+)\\}\\}");
     static final Pattern BLOCK=Pattern.compile("\\[anki:tts\\b([^\\]]*)\\](.*?)\\[/anki:tts\\s*\\]",Pattern.CASE_INSENSITIVE|Pattern.DOTALL);
     static final Pattern ATTR=Pattern.compile("([a-zA-Z_]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s]+))");
-    static boolean hasRefs(String s){return s!=null&&s.contains("[anki:play:");}
+    static boolean hasRefs(String s){if(s==null)return false;Matcher m=TAG.matcher(s);while(m.find())if(m.group(2)!=null)return true;return false;}
     static Speech blockSpeech(String options,String body){
         Map<String,String> attrs=new HashMap<>();Matcher m=ATTR.matcher(options);
         while(m.find())attrs.put(m.group(1).toLowerCase(Locale.ROOT),m.group(2)!=null?m.group(2):m.group(3)!=null?m.group(3):m.group(4));
@@ -34,12 +34,16 @@ final class TtsLogic {
             if(!active.peek()||!x.startsWith("tts "))continue;
             int colon=x.indexOf(':');if(colon<0)continue;
             String[] opts=x.substring(4,colon).trim().split("\\s+");if(opts.length==0)continue;
-            String field=x.substring(colon+1).trim();if(!fields.containsKey(field))continue;String value=fields.get(field);if(value==null||value.trim().isEmpty())continue;
+            String field=x.substring(colon+1).trim();if(field.startsWith("text:"))field=field.substring(5).trim();if(!fields.containsKey(field))continue;String value=fields.get(field);if(value==null||value.trim().isEmpty())continue;
             float rate=1f;String voices="";for(String opt:opts){if(opt.startsWith("speed="))try{rate=Math.max(.1f,Math.min(3f,Float.parseFloat(opt.substring(6))));}catch(NumberFormatException ignored){}else if(opt.startsWith("voices="))voices=opt.substring(7);}
-            out.add(new Speech(opts[0].replace('_','-'),value,rate,voices));
+            String lang=opts[0].startsWith("lang=")?opts[0].substring(5):opts[0];if(!lang.isEmpty()&&Float.isFinite(rate))out.add(new Speech(lang.replace('_','-'),value,rate,voices));
         }return out;
     }
-    static List<Item> items(String front,String back,String rawBack,List<Speech> q,List<Speech> a){
+    static List<Item> items(String front,String back,String rawBack,List<Speech> q,List<Speech> a){return items(front,back,null,rawBack,q,a);}
+    static List<Item> items(String front,String back,String rawFront,String rawBack,List<Speech> q,List<Speech> a){
+        // Some provider versions return literal TTS blocks only in the simple rendering.
+        // Recover them only if no fixed sound refs would be lost; never guess mixed order.
+        front=preferRawTts(front,rawFront);back=preferRawTts(back,rawBack);
         List<Item> result=new ArrayList<>();
         append(result,front,null,q,false);
         // Legacy AnkiDroid TTS blocks survive rendering as literal text. FrontSide
@@ -62,6 +66,11 @@ final class TtsLogic {
         }
         append(result,fixedBack,unfixedBack,a,true);
         return result;
+    }
+    private static String preferRawTts(String fixed,String raw){
+        if(raw==null||!BLOCK.matcher(raw).find()||hasRefs(raw))return fixed;
+        if(fixed==null||!EVENTS.matcher(fixed).find())return raw;
+        return fixed;
     }
     private static final Pattern EVENTS=Pattern.compile("\\[anki:tts\\b([^\\]]*)\\](.*?)\\[/anki:tts\\s*\\]|\\[sound:([^\\]\\r\\n]+)\\]|\\[anki:play:([qa]):(\\d+)\\]",Pattern.CASE_INSENSITIVE|Pattern.DOTALL);
     private static String removeBlocks(String s){return BLOCK.matcher(s==null?"":s).replaceAll("");}
