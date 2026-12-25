@@ -3,3 +3,10 @@
 local.properties
 *.iml
 .idea/
+
+# Never commit signing credentials
+*.keystore
+*.jks
+*.p12
+*.pfx
+signing.properties
