@@ -17,13 +17,13 @@ public class PlaybackService extends Service {
     static volatile String status=Lang.tr("尚未开始"); static volatile boolean running=false;
     private final Handler h=new Handler(Looper.getMainLooper());
     private final ExecutorService loader=Executors.newSingleThreadExecutor(); private volatile int loadGeneration=0; private boolean loading=false;
-    private AnkiReader.Resolver resolver; private JSONObject currentTrack; private volatile int requestGeneration=0; private TextToSpeech tts; private boolean ttsReady=false; private File pendingSpeech, targetSpeech; private String utterance; private long utteranceId=0; private MediaPlayer player; private MediaSession session; private AudioManager manager; private AudioFocusRequest focus;
+    private AnkiReader.Resolver resolver; private JSONObject currentTrack; private volatile int requestGeneration=0; private TextToSpeech tts; private boolean ttsReady=false,ttsInitFailed=false; private File pendingSpeech, targetSpeech; private String utterance; private long utteranceId=0; private MediaPlayer player; private MediaSession session; private AudioManager manager; private AudioFocusRequest focus;
     private PowerManager.WakeLock wake; private JSONArray tracks; private AudioLogic.Picker picker;
     private int card=-1,part=0,played=0,repeat=1,gap=0,failed=0,historyPos=-1;
     private final ArrayList<Integer> history=new ArrayList<>(); private final ArrayDeque<Integer> upcoming=new ArrayDeque<>(); private volatile boolean paused=false; private boolean ready=false,focusHeld=false,resumeOnGain=false;
     private static final String CHANNEL="anki_audio"; private final AudioAttributes attrs=new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build();
     private final BroadcastReceiver noisy=new BroadcastReceiver(){public void onReceive(Context c,Intent i){if(!paused)pause(false);}};
-    @Override public void onCreate(){super.onCreate();Lang.init(this);running=true;tts=new TextToSpeech(this,code->new Handler(Looper.getMainLooper()).post(()->{if(!running)return;ttsReady=code==TextToSpeech.SUCCESS;if(ttsReady){tts.setAudioAttributes(attrs);tts.setOnUtteranceProgressListener(new UtteranceProgressListener(){public void onStart(String id){}public void onDone(String id){h.post(()->{if(id.equals(utterance))speechDone();});}public void onError(String id){h.post(()->{if(id.equals(utterance))speechError();});}});}}));manager=getSystemService(AudioManager.class);wake=getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"AnkiAudio:playback");wake.setReferenceCounted(false);
+    @Override public void onCreate(){super.onCreate();Lang.init(this);running=true;tts=new TextToSpeech(this,code->new Handler(Looper.getMainLooper()).post(()->{if(!running)return;ttsReady=code==TextToSpeech.SUCCESS;ttsInitFailed=!ttsReady;if(ttsReady){tts.setAudioAttributes(attrs);tts.setOnUtteranceProgressListener(new UtteranceProgressListener(){public void onStart(String id){}public void onDone(String id){h.post(()->{if(id.equals(utterance))speechDone();});}public void onError(String id){h.post(()->{if(id.equals(utterance))speechError();});}});}}));manager=getSystemService(AudioManager.class);wake=getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"AnkiAudio:playback");wake.setReferenceCounted(false);
         focus=new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).setAudioAttributes(attrs).setWillPauseWhenDucked(true).setOnAudioFocusChangeListener(change->{if(change==AudioManager.AUDIOFOCUS_GAIN){focusHeld=true;if(resumeOnGain){resumeOnGain=false;resume();}}else if(change==AudioManager.AUDIOFOCUS_LOSS){focusHeld=false;pause(false);}else if(!paused){pause(true);}},h).build();
         getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel(CHANNEL,"Anki audio playback",NotificationManager.IMPORTANCE_LOW));
         session=new MediaSession(this,"AnkiAudio");session.setCallback(new MediaSession.Callback(){@Override public void onPlay(){resume();}@Override public void onPause(){pause(false);}@Override public void onSkipToNext(){next();}@Override public void onSkipToPrevious(){previous();}@Override public void onStop(){stopSelf();}},h);session.setActive(true);
@@ -67,23 +67,20 @@ public class PlaybackService extends Service {
     private JSONObject clip() throws JSONException{return currentTrack.getJSONArray("audio").getJSONObject(part);}
     private void play(){if(currentTrack==null)return;release();if(paused){try{status=currentTrack.getString("deck")+"  ·  "+clip().getString("name");}catch(Exception ignored){}publish();return;}if(!acquireFocus()){pause(false);status=Lang.tr("无法获得音频焦点，请暂停其他播放器后重试");publish();return;}hold();try{JSONObject t=currentTrack,c=clip();status=t.getString("deck")+"  ·  "+c.getString("name")+"  ("+(played+1)+"/"+repeat+")";
         if(c.has("tts")){
-            if(!ttsReady){status=Lang.tr("TTS engine not ready");publish();h.postDelayed(()->{if(!paused){if(ttsReady)play();else bad();}},1500);return;}
-            Locale locale=Locale.forLanguageTag(c.getString("lang"));int support=tts.setLanguage(locale);
-            if(support<TextToSpeech.LANG_AVAILABLE&&("fil".equals(locale.getLanguage())||"tl".equals(locale.getLanguage())))support=tts.setLanguage(Locale.forLanguageTag("fil".equals(locale.getLanguage())?"tl-PH":"fil-PH"));
-            if(support<TextToSpeech.LANG_AVAILABLE){status=Lang.tr("TTS language unavailable: ")+c.getString("lang");publish();h.postDelayed(this::bad,1500);return;}
-            String requested=c.optString("voices","");if(!requested.isEmpty()&&tts.getVoices()!=null){outer:for(String v:requested.split(","))for(Voice voice:tts.getVoices())if(voice.getName().equals(v)){tts.setVoice(voice);break outer;}}
+            if(!ttsReady){if(ttsInitFailed){ttsFailure("Android TTS initialization failed");return;}status=Lang.tr("TTS engine not ready");publish();final int req=requestGeneration;h.postDelayed(()->{if(!paused&&req==requestGeneration){if(ttsReady)play();else ttsFailure("Android TTS engine initialization timeout");}},10000);return;}
+            if(!configureVoice(c)){ttsFailure("TTS language unavailable: "+c.getString("lang"));return;}
             tts.setSpeechRate((float)c.optDouble("rate",1));String spoken=c.getString("tts");
-            if(spoken.length()>TextToSpeech.getMaxSpeechInputLength()){bad();return;}
+            if(spoken.length()>TextToSpeech.getMaxSpeechInputLength()){ttsFailure("TTS text exceeds Android engine limit");return;}
             File file=SpeechCache.file(this,tts,c);
-            if(file.isFile()&&file.length()>44){file.setLastModified(System.currentTimeMillis());playMedia(Uri.fromFile(file));return;}
+            if(file.isFile()&&file.length()>44){file.setLastModified(System.currentTimeMillis());try{playMedia(Uri.fromFile(file));return;}catch(Exception e){release();file.delete();speakDirect();return;}}
             targetSpeech=file;pendingSpeech=new File(file.getParentFile(),file.getName()+"."+UUID.randomUUID()+".tmp");utterance="anki-"+(++utteranceId);
             int rc=tts.synthesizeToFile(spoken,new Bundle(),pendingSpeech,utterance);
-            if(rc==TextToSpeech.ERROR){speechError();}else{String id=utterance;h.postDelayed(()->{if(id.equals(utterance)&&pendingSpeech!=null){utterance=null;tts.stop();speechError();}},45000);publish();}return;
+            if(rc==TextToSpeech.ERROR){speechError();}else{String id=utterance;h.postDelayed(()->{if(id.equals(utterance)&&pendingSpeech!=null){utterance=null;tts.stop();speechError();}},8000);publish();}return;
         }
         playMedia(Uri.parse(c.getString("uri")));
     }catch(Exception e){bad();}}
     private void playMedia(Uri uri) throws Exception {
-        MediaPlayer p=new MediaPlayer();player=p;ready=false;p.setAudioAttributes(attrs);p.setDataSource(this,uri);p.setOnPreparedListener(mp->{if(player!=mp)return;ready=true;if(!paused){mp.start();publish();}});p.setOnCompletionListener(mp->{if(player==mp){failed=0;advance(false);}});p.setOnErrorListener((mp,what,extra)->{if(player==mp){if("file".equals(uri.getScheme()))new File(uri.getPath()).delete();bad();}return true;});p.prepareAsync();publish();
+        MediaPlayer p=new MediaPlayer();player=p;ready=false;p.setAudioAttributes(attrs);p.setDataSource(this,uri);p.setOnPreparedListener(mp->{if(player!=mp)return;ready=true;if(!paused){mp.start();publish();}});p.setOnCompletionListener(mp->{if(player==mp){failed=0;advance(false);}});p.setOnErrorListener((mp,what,extra)->{if(player==mp){if("file".equals(uri.getScheme())){new File(uri.getPath()).delete();release();speakDirect();}else bad();}return true;});p.prepareAsync();publish();
     }
     private void speechDone(){
         utterance=null;if(pendingSpeech==null){failed=0;advance(false);return;}
@@ -91,8 +88,23 @@ public class PlaybackService extends Service {
         if(temp.length()>44&&temp.renameTo(dest)){try{playMedia(Uri.fromFile(dest));loader.submit(()->SpeechCache.trim(this));return;}catch(Exception e){dest.delete();}}
         temp.delete();speakDirect();
     }
-    private void speechError(){utterance=null;if(pendingSpeech!=null){pendingSpeech.delete();pendingSpeech=null;targetSpeech=null;speakDirect();}else bad();}
-    private void speakDirect(){try{utterance="anki-"+(++utteranceId);if(tts.speak(clip().getString("tts"),TextToSpeech.QUEUE_FLUSH,null,utterance)==TextToSpeech.ERROR){utterance=null;bad();}}catch(Exception e){utterance=null;bad();}}
+    private void speechError(){utterance=null;if(pendingSpeech!=null){pendingSpeech.delete();pendingSpeech=null;targetSpeech=null;speakDirect();}else ttsFailure("Android TTS speech failed");}
+    private void ttsFailure(String message){android.util.Log.w("AnkiAudioTTS",message);status=message;publish();h.postDelayed(()->{if(!paused)bad();},2500);}
+    private static boolean sameLanguage(Locale a,Locale b){String x=a.getLanguage(),y=b.getLanguage();return x.equals(y)||(("fil".equals(x)||"tl".equals(x))&&("fil".equals(y)||"tl".equals(y)));}
+    private boolean configureVoice(JSONObject c) throws JSONException {
+        Locale wanted=Locale.forLanguageTag(c.getString("lang").replace('_','-'));
+        Set<Voice> available=tts.getVoices();List<Voice> voices=available==null?Collections.emptyList():new ArrayList<>(available);
+        for(String name:c.optString("voices","").split(",")){for(Voice v:voices)if(v.getName().equals(name.trim())&&sameLanguage(v.getLocale(),wanted)&&tts.setVoice(v)==TextToSpeech.SUCCESS)return true;}
+        // Prefer installed voices, preserving the card's language and region. Never fall back to English for Filipino.
+        boolean supported=tts.setLanguage(wanted)>=TextToSpeech.LANG_AVAILABLE;
+        if(!supported&&("fil".equals(wanted.getLanguage())||"tl".equals(wanted.getLanguage())))supported=tts.setLanguage(Locale.forLanguageTag("fil".equals(wanted.getLanguage())?"tl-PH":"fil-PH"))>=TextToSpeech.LANG_AVAILABLE;
+        if(supported)return true;
+        List<Voice> matching=new ArrayList<>();for(Voice v:voices)if(sameLanguage(v.getLocale(),wanted)&&!v.getFeatures().contains("notInstalled"))matching.add(v);
+        matching.sort(Comparator.comparing((Voice v)->!v.getLocale().getCountry().equals(wanted.getCountry())).thenComparing(Voice::isNetworkConnectionRequired).thenComparing(Voice::getName));
+        for(Voice v:matching)if(tts.setVoice(v)==TextToSpeech.SUCCESS)return true;
+        return false;
+    }
+    private void speakDirect(){try{utterance="anki-"+(++utteranceId);String id=utterance;String spoken=clip().getString("tts");status=Lang.tr("TTS")+": "+clip().getString("lang")+" · "+spoken;publish();if(tts.speak(spoken,TextToSpeech.QUEUE_FLUSH,null,id)==TextToSpeech.ERROR){utterance=null;ttsFailure("Android TTS rejected speech: "+clip().getString("lang"));}else h.postDelayed(()->{if(id.equals(utterance)){utterance=null;tts.stop();ttsFailure("Android TTS playback timeout");}},Math.max(30000L,spoken.length()*300L));}catch(Exception e){utterance=null;ttsFailure("Android TTS error: "+e.getClass().getSimpleName());}}
     private void cancelSpeech(){if(utterance!=null){utterance=null;if(tts!=null)tts.stop();}if(pendingSpeech!=null){pendingSpeech.delete();pendingSpeech=null;targetSpeech=null;}}
     private void bad(){failed++;if(failed>=100){status=Lang.tr("Audio unavailable; retrying in 30 seconds");publish();release();unhold();h.postDelayed(()->{failed=0;next();},30000);return;}advance(true);}
     private void advance(boolean error){release();try{part++;if(part>=currentTrack.getJSONArray("audio").length()){if(++played>=repeat){if(!paused)h.postDelayed(this::next,error?50:gap*1000L);return;}part=0;}if(!paused)h.postDelayed(this::play,error?50:gap*1000L);}catch(Exception e){failStop(Lang.tr("播放队列异常：")+e.getMessage());}}
