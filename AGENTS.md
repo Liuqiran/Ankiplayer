@@ -1,23 +1,14 @@
-# Android upgrade compatibility (mandatory for all contributors and agents)
+# Android upgrade compatibility (mandatory)
 
-Every distributed APK must install as an in-place update without uninstalling, clearing application data, or resetting preferences. Do not instruct users to uninstall as a routine workaround.
+The owner authorized a one-time migration from lost legacy debug signing to a persistent release key on 2026-12-25. After the first installation with the new key, every distributed APK must support in-place upgrades.
 
-- Preserve applicationId `io.local.ankiaudio` and the existing Android signing identity. Never silently generate or replace the signing key.
-- Increase versionCode for every new distributed version and update versionName. Never reuse a lower versionCode; check the last distributed APK, not only source history.
-- Preserve settings, local data, database migrations, file permissions and existing functionality. Test upgrading from the previous distributed APK (adb install -r) and verify settings/data survive. Do not claim device testing unless performed.
-- The build workflow `.github/workflows/build.yml` fails closed if the signing key is missing, and checks the APK certificate before uploading. Never bypass this check to publish a build.
-- Use only a trusted signing keystore. The current Gradle debug signing configuration expects an Android debug-format keystore with alias androiddebugkey and store/key password android. Store the ORIGINAL compatible keystore securely offline and in repository Actions secret APK_SIGNING_KEYSTORE_BASE64 (base64-encoded file), and set repository Actions variable APK_SIGNING_CERT_SHA256 to the SHA-256 certificate digest of a trusted prior APK. Do not commit keystores, print private key material, or upload it as a public artifact.
-- The existing exact Actions cache ankiplayer-debug-signing-v1 is a transitional fallback only. Caches can expire or be evicted; migrate the original key to the repository secret rather than creating a new one. If the cache is unavailable, stop and recover the old signing key.
+- Preserve applicationId `io.local.ankiaudio`, the new signing identity, and all preferences/data. Never regenerate or replace the key automatically.
+- Increase versionCode for every distributed version. Check the last distributed APK and test upgrades using adb install -r before release.
+- The owner runs scripts/setup-signing.sh on a trusted computer to provision the persistent encrypted PKCS12 keystore (alias ankiplayer), password and pinned SHA-256 certificate fingerprint. Store the two secrets only in GitHub Actions Secrets and keep a separate encrypted offline backup.
+- Never publish keystores, credentials or private key material, including via Actions caches, logs and artifacts. No fallback to a random/debug signing identity.
+- Build unsigned release APKs for testing/build verification; sign distribution APKs using apksigner and compare the actual SHA-256 certificate fingerprint to APK_SIGNING_CERT_SHA256 before distributing.
+- GitHub Releases use version tags vX.Y.Z matching versionName. Do not overwrite existing releases or reuse version codes.
+- For F-Droid, prefer reproducible builds with the same upstream developer certificate; a differently signed package cannot update an existing installation.
+- Do not claim device testing, reproducibility or a successful release without verification.
 
-## Maintainer setup
-
-Compare the certificate from the currently installed/trusted prior APK using Android SDK build-tools:
-```sh
-apksigner verify --print-certs previous.apk
-```
-With the verified matching keystore on a trusted machine, using GitHub CLI:
-```sh
-base64 < /secure/path/debug.keystore | tr -d '\n' | gh secret set APK_SIGNING_KEYSTORE_BASE64 --repo Liuqiran/Ankiplayer
-gh variable set APK_SIGNING_CERT_SHA256 --repo Liuqiran/Ankiplayer --body 'REPLACE_WITH_TRUSTED_CERT_SHA256'
-```
-Keep an encrypted offline backup of the key. The certificate digest is public and may be stored in the repository variable. Never paste the private key in chat.
+See README and scripts/setup-signing.sh for owner setup.
