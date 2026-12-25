@@ -5,6 +5,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      KEY_CONFIGURED: ${{ secrets.APK_SIGNING_KEYSTORE_BASE64 != '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -22,12 +24,55 @@ jobs:
         with:
           gradle-version: '8.9'
       - run: bash tests/run.sh
-      - name: Restore debug signing key for future updates
-        uses: actions/cache@v4
+      - name: Restore existing legacy signing key (never create a replacement)
+        if: ${{ env.KEY_CONFIGURED == 'false' }}
+        id: legacy-key
+        uses: actions/cache/restore@v4
         with:
           path: ~/.android/debug.keystore
           key: ankiplayer-debug-signing-v1
-      - run: gradle --no-daemon :app:assembleDebug
+      - name: Install persistent Android signing key
+        shell: bash
+        env:
+          APK_KEY_B64: ${{ secrets.APK_SIGNING_KEYSTORE_BASE64 }}
+          EXPECTED_CERT: ${{ vars.APK_SIGNING_CERT_SHA256 }}
+          LEGACY_CACHE_HIT: ${{ steps.legacy-key.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.android"
+          KEY="$HOME/.android/debug.keystore"
+          if [[ -n "$APK_KEY_B64" ]]; then
+            if [[ -z "$EXPECTED_CERT" ]]; then
+              echo "::error::Set APK_SIGNING_CERT_SHA256 to the trusted installed APK certificate fingerprint."
+              exit 1
+            fi
+            umask 077
+            printf '%s' "$APK_KEY_B64" | base64 --decode > "$KEY"
+          elif [[ "$LEGACY_CACHE_HIT" != true ]]; then
+            echo "::error::Legacy signing key unavailable. Restore the original keystore in repository secrets; refusing to generate an incompatible APK."
+            exit 1
+          fi
+          test -s "$KEY"
+          chmod 600 "$KEY"
+          keytool -list -keystore "$KEY" -storepass android -alias androiddebugkey >/dev/null
+      - name: Build APK
+        run: gradle --no-daemon :app:assembleDebug
+      - name: Verify APK signing certificate
+        shell: bash
+        env:
+          EXPECTED_CERT: ${{ vars.APK_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          CERT=$("$SDK/build-tools/35.0.0/apksigner" verify --print-certs "$APK" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          [[ "$CERT" =~ ^[0-9a-fA-F]{64}$ ]]
+          EXPECTED=$(printf '%s' "$EXPECTED_CERT" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+          if [[ -n "$EXPECTED" && "${CERT,,}" != "$EXPECTED" ]]; then
+            echo "::error::APK certificate does not match trusted signing certificate."
+            exit 1
+          fi
+          echo "APK signing certificate SHA-256: $CERT"
       - uses: actions/upload-artifact@v4
         with:
           name: AnkiAudioPlayer-debug
