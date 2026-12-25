@@ -28,6 +28,29 @@ jobs:
       - run: bash tests/run.sh
       - name: Compile unsigned release APK
         run: gradle --no-daemon :app:assembleRelease
+      - name: Save unsigned build for reproducibility checks (not installable)
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-release-not-installable
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+  sign:
+    if: github.ref_type == 'tag' || vars.APK_SIGNING_CERT_SHA256 != ''
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare signing tools
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "$SDKMANAGER" 'build-tools;35.0.0'
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-release-not-installable
+          path: app/build/outputs/apk/release
       - name: Sign and verify with persistent developer key
         shell: bash
         env:
@@ -67,7 +90,7 @@ jobs:
           if-no-files-found: error
   publish:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: sign
     runs-on: ubuntu-latest
     permissions:
       contents: write
