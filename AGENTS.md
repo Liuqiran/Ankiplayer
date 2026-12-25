@@ -1,14 +1,10 @@
-# Android upgrade compatibility (mandatory)
+# Android test distribution and upgrade compatibility
 
-The owner authorized a one-time migration from lost legacy debug signing to a persistent release key on 2026-12-25. After the first installation with the new key, every distributed APK must support in-place upgrades.
+The owner explicitly authorized restoring automatic debug signing for public test downloads on 2026-12-25. Permanent release signing and app-store distribution are postponed.
 
-- Preserve applicationId `io.local.ankiaudio`, the new signing identity, and all preferences/data. Never regenerate or replace the key automatically.
-- Increase versionCode for every distributed version. Check the last distributed APK and test upgrades using adb install -r before release.
-- The owner runs scripts/setup-signing.sh on a trusted computer to provision the persistent encrypted PKCS12 keystore (alias ankiplayer), password and pinned SHA-256 certificate fingerprint. Store the two secrets only in GitHub Actions Secrets and keep a separate encrypted offline backup.
-- Never publish keystores, credentials or private key material, including via Actions caches, logs and artifacts. No fallback to a random/debug signing identity.
-- Build unsigned release APKs for testing/build verification; sign distribution APKs using apksigner and compare the actual SHA-256 certificate fingerprint to APK_SIGNING_CERT_SHA256 before distributing.
-- GitHub Releases use version tags vX.Y.Z matching versionName. Do not overwrite existing releases or reuse version codes.
-- For F-Droid, prefer reproducible builds with the same upstream developer certificate; a differently signed package cannot update an existing installation.
-- Do not claim device testing, reproducibility or a successful release without verification.
-
-See README and scripts/setup-signing.sh for owner setup.
+- Keep applicationId `io.local.ankiaudio`, preserve preferences and data, and increment versionCode for new distributed versions.
+- Use Gradle assembleDebug for now. Verify the signature using apksigner before uploading or publishing. The debug key may differ across runners; never promise in-place upgrades. Never publish or cache private key material in a public repository.
+- GitHub Releases test builds must be marked prerelease, with a clear signing warning. Never overwrite an existing version's APK.
+- Do not ask users to uninstall AnkiDroid. If an old player cannot be updated, warn that uninstalling the player erases its settings.
+- Permanent signing setup remains available in scripts/setup-signing.sh for later owner-authorized migration; do not enable or change it automatically.
+- Do not claim device testing or successful publishing unless verified.

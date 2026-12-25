@@ -3,12 +3,13 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    tags: ['v*']
 permissions:
   contents: read
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -26,81 +27,58 @@ jobs:
         with:
           gradle-version: '8.9'
       - run: bash tests/run.sh
-      - name: Compile unsigned release APK
-        run: gradle --no-daemon :app:assembleRelease
-      - name: Save unsigned build for reproducibility checks (not installable)
-        uses: actions/upload-artifact@v4
-        with:
-          name: unsigned-release-not-installable
-          path: app/build/outputs/apk/release/app-release-unsigned.apk
-          if-no-files-found: error
-  sign:
-    if: github.ref_type == 'tag' || vars.APK_SIGNING_CERT_SHA256 != ''
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - name: Prepare signing tools
-        run: |
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          "$SDKMANAGER" 'build-tools;35.0.0'
-      - uses: actions/download-artifact@v4
-        with:
-          name: unsigned-release-not-installable
-          path: app/build/outputs/apk/release
-      - name: Sign and verify with persistent developer key
+      - name: Build installable debug-signed test APK
+        run: gradle --no-daemon :app:assembleDebug
+      - name: Verify APK signature and metadata
+        id: verify
         shell: bash
-        env:
-          APK_KEY_B64: ${{ secrets.APK_SIGNING_KEYSTORE_BASE64 }}
-          APK_KEY_PASSWORD: ${{ secrets.APK_SIGNING_KEYSTORE_PASSWORD }}
-          EXPECTED_CERT: ${{ vars.APK_SIGNING_CERT_SHA256 }}
         run: |
           set -euo pipefail
-          umask 077
-          if [[ -z "$APK_KEY_B64" || -z "$APK_KEY_PASSWORD" || -z "$EXPECTED_CERT" ]]; then
-            echo "::error::Permanent release signing not configured. Owner must run scripts/setup-signing.sh."
-            exit 1
-          fi
-          KEY_DIR="$(mktemp -d "$RUNNER_TEMP/ankiplayer-signing.XXXXXX")"
-          trap 'rm -rf "$KEY_DIR"' EXIT
-          printf '%s' "$APK_KEY_B64" | base64 --decode > "$KEY_DIR/key.p12"
-          unset APK_KEY_B64
+          APK=app/build/outputs/apk/debug/app-debug.apk
           TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          "$TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          BADGING=$("$TOOLS/aapt" dump badging "$APK")
+          VERSION=$(printf '%s\n' "$BADGING" | sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p")
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$BADGING" == *"name='io.local.ankiaudio'"* ]]
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           mkdir -p dist
-          APK=app/build/outputs/apk/release/app-release-unsigned.apk
-          "$TOOLS/zipalign" -c 4 "$APK"
-          "$TOOLS/apksigner" sign --ks "$KEY_DIR/key.p12" --ks-key-alias ankiplayer --ks-pass env:APK_KEY_PASSWORD --key-pass env:APK_KEY_PASSWORD --out dist/AnkiAudioPlayer.apk "$APK"
-          unset APK_KEY_PASSWORD
-          CERT=$("$TOOLS/apksigner" verify --print-certs dist/AnkiAudioPlayer.apk | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
-          EXPECTED=$(printf '%s' "$EXPECTED_CERT" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
-          [[ "$CERT" =~ ^[a-fA-F0-9]{64}$ && "${CERT,,}" == "$EXPECTED" ]] || { echo "::error::Unexpected signing certificate"; exit 1; }
-          echo "Verified certificate SHA-256: $CERT"
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            VERSION=$("$TOOLS/aapt" dump badging dist/AnkiAudioPlayer.apk | sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p")
-            [[ "$GITHUB_REF_NAME" == "v$VERSION" ]] || { echo "::error::Tag must match APK versionName"; exit 1; }
-          fi
+          cp "$APK" dist/AnkiAudioPlayer.apk
           (cd dist && sha256sum AnkiAudioPlayer.apk > AnkiAudioPlayer.apk.sha256)
       - uses: actions/upload-artifact@v4
         with:
-          name: AnkiAudioPlayer-signed
+          name: AnkiAudioPlayer-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-test-release
           path: dist/
           if-no-files-found: error
   publish:
-    if: github.ref_type == 'tag'
-    needs: sign
+    if: github.ref == 'refs/heads/main'
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    concurrency:
+      group: publish-test-${{ needs.build.outputs.version }}
+      cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: AnkiAudioPlayer-signed
+          name: verified-test-release
           path: dist
-      - name: Publish verified APK as GitHub Release
+      - name: Publish installable test APK once per version
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        shell: bash
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes dist/AnkiAudioPlayer.apk dist/AnkiAudioPlayer.apk.sha256
+          set -euo pipefail
+          TAG="v$VERSION"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists. Never overwrite existing APKs."
+            exit 0
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Anki Audio Player $TAG (test build)" --notes "Automatically debug-signed Android test APK. Download AnkiAudioPlayer.apk from Assets. Requires compatible AnkiDroid. Signing identity may differ between versions; in-place updates are not guaranteed. Do not uninstall AnkiDroid. This is not a production-signed release." dist/AnkiAudioPlayer.apk dist/AnkiAudioPlayer.apk.sha256
