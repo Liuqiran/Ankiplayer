@@ -114,7 +114,7 @@ final class AnkiReader {
                 if(TtsLogic.hasRefs(card.front)||TtsLogic.hasRefs(card.back)){
                     try{q=speech(card,false);a=speech(card,true);}catch(Exception ignored){partial=true;}
                 }
-                for(TtsLogic.Item item:TtsLogic.items(card.front,card.back,card.rawBack,q,a)){
+                for(TtsLogic.Item item:TtsLogic.items(card.front,card.back,card.rawFront,card.rawBack,q,a)){
                     if(item.speech!=null){
                         String spoken=android.text.Html.fromHtml(item.speech.text,android.text.Html.FROM_HTML_MODE_LEGACY).toString().trim();
                         if(!spoken.isEmpty())clips.put(new JSONObject().put("name",spoken).put("tts",spoken).put("lang",item.speech.lang).put("rate",item.speech.rate).put("voices",item.speech.voices));
