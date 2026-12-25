@@ -48,6 +48,10 @@ public class AudioLogicTest {
         List<TtsLogic.Item> legacyMix=TtsLogic.items(mixed,null,null,Collections.emptyList(),Collections.emptyList());
         expect(legacyMix.size()==3&&legacyMix.get(0).file.equals("q.mp3")&&legacyMix.get(1).speech.rate==.8f&&legacyMix.get(2).file.equals("r.mp3"),"legacy block mixed with sound files");
         expect(TtsLogic.items("[anki:tts lang=fil_PH speed=1]same[/anki:tts]","[anki:tts lang=en_US speed=1]same[/anki:tts]",null,Collections.emptyList(),Collections.emptyList()).size()==2,"same text in different languages");
+        List<TtsLogic.Item> recovered=TtsLogic.items("salamat","Thanks",front,back,Collections.emptyList(),Collections.emptyList());
+        expect(recovered.size()==2&&recovered.get(0).speech.lang.equals("fil-PH")&&recovered.get(1).speech.lang.equals("en-US"),"recover literal TTS from simple rendering");
+        expect(TtsLogic.fromTemplate("{{tts lang=fil_PH speed=1.0:text:Tagalog}}",fields).get(0).lang.equals("fil-PH"),"AnkiDroid language option and text filter");
+        expect(TtsLogic.hasRefs("[ANKI:PLAY:q:0]"),"case-insensitive native reference");
         System.out.println("PASS: "+checks+" checks; random draw counts = "+Arrays.toString(counts));
     }
 }
